@@ -4,7 +4,7 @@
 use crate::sys;
 use serde_json::{Value, json};
 use std::io::Write;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
@@ -17,8 +17,8 @@ pub struct Remote {
     pub clone: String,
 }
 
-fn feed(program: &str, args: &[&str], input: &str) -> Option<(bool, String)> {
-    let mut p = sys::command(program)
+fn feed(mut program: Command, args: &[&str], input: &str) -> Option<(bool, String)> {
+    let mut p = program
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
@@ -36,27 +36,30 @@ fn feed(program: &str, args: &[&str], input: &str) -> Option<(bool, String)> {
 
 /// Chave de acesso já guardada neste computador. Nunca é gravada nem mostrada pelo Turbo.
 fn token() -> Option<String> {
-    if let Some((true, t)) = feed("gh", &["auth", "token", "--hostname", "github.com"], "") {
+    if let Some((true, t)) = sys::gh().and_then(|gh| feed(sys::command(gh), &["auth", "token", "--hostname", "github.com"], "")) {
         let t = t.trim();
         if !t.is_empty() {
             return Some(t.to_owned());
         }
     }
-    let (ok, out) = feed("git", &["credential", "fill"], "protocol=https\nhost=github.com\n\n")?;
+    let mut git = sys::git()?;
+    git.current_dir(std::env::temp_dir());
+    let (ok, out) = feed(git, &["credential", "fill"], "protocol=https\nhost=github.com\n\n")?;
     out.lines().find_map(|l| l.strip_prefix("password=")).filter(|_| ok).map(str::to_owned)
 }
 
 fn call(token: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let mut cfg = format!(
-        "url = \"https://api.github.com{}\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/vnd.github+json\"\nuser-agent = \"Turbo\"\nsilent\nmax-time = 25\nwrite-out = \"\\n%{{http_code}}\"\n",
+        "url = \"https://api.github.com{}\"\nproto = \"=https\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/vnd.github+json\"\nuser-agent = \"Turbo\"\nsilent\nmax-time = 25\nwrite-out = \"\\n%{{http_code}}\"\n",
         quote(path),
         quote(token)
     );
     if let Some(b) = body {
         cfg += &format!("request = \"POST\"\nheader = \"Content-Type: application/json\"\ndata = \"{}\"\n", quote(&b.to_string()));
     }
-    let (_, out) = feed("curl.exe", &["-K", "-"], &cfg).ok_or("Não consegui falar com a internet")?;
+    // O "-q" vem primeiro para o curl não juntar ajustes de outros lugares do computador.
+    let (_, out) = feed(sys::command(sys::system("curl.exe")), &["-q", "-K", "-"], &cfg).ok_or("Não consegui falar com a internet")?;
     let (text, code) = out.rsplit_once('\n').ok_or("O GitHub não respondeu")?;
     let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     match code.trim() {

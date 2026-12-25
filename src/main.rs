@@ -6,6 +6,7 @@ mod app;
 mod cmd;
 mod deck;
 mod diffview;
+mod draft;
 mod editor;
 mod font;
 mod garage;
@@ -13,6 +14,7 @@ mod geom;
 mod gfx;
 mod git;
 mod github;
+mod guard;
 mod icon;
 mod pop;
 mod prefs;
@@ -28,14 +30,28 @@ mod text;
 mod theme;
 mod tree;
 mod ui;
+mod update;
 mod watch;
 mod win;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    sys::only_system_dlls();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     note_crashes();
+    // A versão nova responde isto antes de entrar no lugar da antiga.
+    if args.first().is_some_and(|a| a == "--versao") {
+        println!("{}", update::NOW);
+        return;
+    }
+    // Reabrindo depois de atualizar: espera a janela antiga terminar de fechar.
+    if args.first().is_some_and(|a| a == "--depois-de") {
+        if let Some(pid) = args.get(1).and_then(|p| p.parse().ok()) {
+            sys::wait_exit(pid, 20_000);
+        }
+        args.drain(..args.len().min(2));
+    }
     sys::allow_ctrl_c();
     if args.first().is_some_and(|a| a == "--roteiro") {
         let code = {
@@ -46,6 +62,8 @@ fn main() {
     }
     let here = std::env::current_dir().unwrap_or_default();
     let paths: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).map(|a| here.join(a.trim_matches('"')).display().to_string()).collect();
+    // Aberto de dentro de uma pasta, o Windows a prende enquanto o programa roda e procura nela programas e bibliotecas.
+    let _ = std::env::set_current_dir(std::env::var_os("USERPROFILE").map_or_else(|| sys::system(""), std::path::PathBuf::from));
     // Já tem um Turbo aberto: ele recebe a pasta e vem para a frente.
     if std::env::var_os("TURBO_DADOS").is_none() && win::hand_over(paths.first().map_or("", String::as_str)) {
         return;
@@ -64,6 +82,7 @@ fn main() {
     if let Err(e) = start() {
         sys::alert(&format!("O Turbo não conseguiu abrir a janela.\n\n{e}"));
     }
+    term::farewell();
 }
 
 /// Anota em erro.log onde o programa tropeçou. Só o lugar no código e a mensagem, nada do que está aberto.
@@ -73,7 +92,10 @@ fn note_crashes() {
         if N.fetch_add(1, Ordering::Relaxed) > 20 {
             return;
         }
-        let what = i.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| i.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+        let what: String =
+            i.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| i.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+        // Algumas mensagens trazem um pedaço do texto que estava aberto: corta curto.
+        let what: String = what.chars().take(160).collect();
         let at = i.location().map_or(String::new(), |l| format!("{}:{}", l.file(), l.line()));
         let (y, m, d, h, min) = git::date_time(git::now());
         let line = format!("{d:02}/{m:02}/{y} {h:02}:{min:02}  versão {}  {at}  {what}\n", env!("CARGO_PKG_VERSION"));

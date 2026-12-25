@@ -77,7 +77,7 @@ pub fn load(p: &Place, what: &What, st: &Status) -> git::Res<Loaded> {
     match what {
         What::Work => {
             let files = git::diff_work(p, st, None)?;
-            let cached = if st.staged() > 0 { git::diff_cached(p).unwrap_or_default() } else { Vec::new() };
+            let cached = if st.staged() > 0 { git::diff_cached(p, st).unwrap_or_default() } else { Vec::new() };
             let mut files: Vec<File> = files
                 .into_iter()
                 .map(|d| {

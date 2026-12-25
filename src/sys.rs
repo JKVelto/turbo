@@ -1,11 +1,12 @@
 //! Conversa com o Windows: área de transferência, lixeira, escolher pasta, abrir no navegador, imagens.
 
 use crate::gfx::Picture;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -59,10 +60,168 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     c
 }
 
-/// Área de transferência só do programa: o roteiro usa esta, para não mexer na de quem está no computador.
-static APART: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-pub fn clipboard_apart() {
-    let _ = APART.set(std::sync::Mutex::default());
+// ---- só rodar o programa verdadeiro ----
+//
+// Pelo nome curto, o Windows procura primeiro ao lado do Turbo e na pasta em que ele foi aberto. Um "git.exe" ou um
+// "powershell.exe" deixado numa pasta recebida rodaria no lugar do verdadeiro. Por isso, sempre o caminho inteiro.
+
+/// Bibliotecas do Windows só da pasta do Windows, nunca as que estiverem ao lado do programa ou na pasta atual.
+pub fn only_system_dlls() {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW};
+    unsafe {
+        let _ = SetDllDirectoryW(w!(""));
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// Programa que vem com o Windows.
+pub fn system(exe: &str) -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let mut b = [0u16; 512];
+        let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut b)) } as usize;
+        if n == 0 || n > b.len() { PathBuf::from(r"C:\Windows\System32") } else { PathBuf::from(OsString::from_wide(&b[..n])) }
+    })
+    .join(exe)
+}
+
+/// Procura na lista de pastas do Windows (PATH). Pasta que depende de onde se está não vale.
+pub fn in_path(exe: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// Programa instalado por fora: na lista do Windows ou no lugar de costume. Assim, o que acabou de ser instalado já vale.
+pub fn installed(exe: &str, usual: &str) -> Option<PathBuf> {
+    in_path(exe).or_else(|| {
+        ["ProgramFiles", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|b| [PathBuf::from(&b).join(usual), PathBuf::from(&b).join("Programs").join(usual)])
+            .find(|p| p.is_file())
+    })
+}
+
+pub fn gh() -> Option<PathBuf> {
+    installed("gh.exe", r"GitHub CLI\gh.exe")
+}
+
+#[derive(Clone)]
+struct Git {
+    exe: PathBuf,
+    /// Lista de pastas para os programas que o próprio git chama (ssh, login).
+    path: Option<OsString>,
+}
+
+/// O git instalado. O que fica na lista do Windows é um atalho que abre outro processo; indo direto ao verdadeiro,
+/// cada consulta sai um terço mais rápida.
+fn find_git() -> Option<Git> {
+    let exe = installed("git.exe", r"Git\cmd\git.exe")?;
+    let root = exe.parent().and_then(Path::parent);
+    let real: Vec<PathBuf> = root
+        .into_iter()
+        .flat_map(|r| ["ucrt64", "clangarm64", "mingw64", "mingw32"].map(|k| r.join(k)))
+        .filter(|d| d.join(r"bin\git.exe").is_file() && d.join(r"libexec\git-core").is_dir())
+        .collect();
+    let ([d], Some(root)) = (&real[..], root) else { return Some(Git { exe, path: None }) };
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let list = [d.join("bin"), root.join(r"usr\bin")].into_iter().chain(std::env::split_paths(&old).filter(|p| p.is_absolute()));
+    match std::env::join_paths(list) {
+        Ok(p) => Some(Git { exe: d.join(r"bin\git.exe"), path: Some(p) }),
+        Err(_) => Some(Git { exe, path: None }),
+    }
+}
+
+/// Comando do git, ou nada se ele não está instalado.
+pub fn git() -> Option<Command> {
+    static GIT: Mutex<Option<Git>> = Mutex::new(None);
+    let mut g = GIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Só guarda quando acha: instalar o git com o Turbo aberto tem que bastar.
+    if g.as_ref().is_none_or(|g| !g.exe.is_file()) {
+        *g = find_git();
+    }
+    let g = g.clone()?;
+    let mut c = command(g.exe);
+    if let Some(p) = g.path {
+        c.env("PATH", p);
+    }
+    Some(c)
+}
+
+/// Espera um processo terminar.
+pub fn wait_exit(pid: u32, ms: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, ms);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// SHA-256 feito pelo próprio Windows.
+pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut out = [0u8; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then_some(out)
+}
+
+pub fn hex(b: &[u8]) -> String {
+    use std::fmt::Write;
+    b.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Abrir este arquivo pelo Windows roda alguma coisa? Vale para programa e para script: um .js, por exemplo, não abre
+/// num editor, ele roda.
+pub fn runs(p: &Path) -> bool {
+    // Para o Windows, "x.exe." e "x.exe " são o mesmo "x.exe".
+    let name = p.file_name().map(|n| n.to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase()).unwrap_or_default();
+    let Some((_, e)) = name.rsplit_once('.') else { return false };
+    let more = [
+        "py",
+        "pyw",
+        "pyz",
+        "rb",
+        "pl",
+        "php",
+        "jar",
+        "sh",
+        "bash",
+        "ahk",
+        "au3",
+        "ps1",
+        "psm1",
+        "appx",
+        "msix",
+        "appinstaller",
+        "xll",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+        "library-ms",
+        "search-ms",
+        "settingcontent-ms",
+    ];
+    let dot = wide(format!(".{e}"));
+    more.contains(&e) || unsafe { AssocIsDangerous(PCWSTR(dot.as_ptr())) }.as_bool()
+}
+
+/// Rodando um roteiro, nada passa para quem está no computador: o que se copia fica só no programa, e o que abriria uma
+/// janela apenas é dito na saída.
+static APART: OnceLock<Mutex<String>> = OnceLock::new();
+pub fn stay_apart() {
+    let _ = APART.set(Mutex::default());
+}
+fn apart(what: &str, target: &OsStr) -> bool {
+    let yes = APART.get().is_some();
+    if yes {
+        println!("{what}: {}", target.to_string_lossy());
+    }
+    yes
 }
 
 pub fn clipboard_get() -> Option<String> {
@@ -115,12 +274,27 @@ pub fn clipboard_picture() -> Option<PathBuf> {
         })();
         let _ = CloseClipboard();
         let (w, h, px) = out?;
-        let dir = std::env::temp_dir().join("Turbo");
+        let dir = pasted_dir();
         std::fs::create_dir_all(&dir).ok()?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
         let to = dir.join(format!("colado-{stamp}.png"));
         save_png(&to, w, h, &px).ok()?;
         Some(to)
+    }
+}
+
+fn pasted_dir() -> PathBuf {
+    std::env::temp_dir().join("Turbo")
+}
+
+/// Prints colados há mais de uma semana já cumpriram o papel: não ficam para sempre no disco.
+pub fn sweep_pasted() {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 86_400);
+    for e in std::fs::read_dir(pasted_dir()).into_iter().flatten().filter_map(std::result::Result::ok) {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("colado-") && n.ends_with(".png") && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < old) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -165,6 +339,9 @@ unsafe fn open_clipboard() -> Option<()> {
 
 /// Abre endereço no navegador, ou arquivo no programa padrão.
 pub fn open_external(target: impl AsRef<OsStr>) {
+    if apart("abriria", target.as_ref()) {
+        return;
+    }
     let t = wide(target);
     unsafe {
         ShellExecuteW(None, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
@@ -173,6 +350,9 @@ pub fn open_external(target: impl AsRef<OsStr>) {
 
 /// Caixa de aviso do próprio Windows, para quando nem a janela abriu.
 pub fn alert(s: &str) {
+    if apart("avisaria", s.as_ref()) {
+        return;
+    }
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let t = wide(s);
     unsafe {
@@ -180,9 +360,29 @@ pub fn alert(s: &str) {
     }
 }
 
+/// Endereço verdadeiro, sem atalhos de pasta pelo caminho.
+pub fn real(p: &Path) -> Option<PathBuf> {
+    let s = std::fs::canonicalize(p).ok()?;
+    let s = s.to_string_lossy();
+    Some(match s.strip_prefix(r"\\?\UNC\") {
+        Some(r) => PathBuf::from(format!(r"\\{r}")),
+        None => PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s)),
+    })
+}
+
+/// Abre uma pasta no Explorador. A barra no fim impede que "pasta.exe", ao lado, rode no lugar de "pasta".
+pub fn open_folder(p: &Path) {
+    let s = p.display().to_string();
+    open_external(format!("{}\\", s.trim_end_matches(['\\', '/'])));
+}
+
 /// Mostra o arquivo no Explorador, já escolhido.
 pub fn reveal(path: &Path) {
-    let _ = command("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    if apart("mostraria", path.as_ref()) {
+        return;
+    }
+    let exe = system("").parent().map_or_else(|| PathBuf::from(r"C:\Windows"), Path::to_owned).join("explorer.exe");
+    let _ = command(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
 /// Manda para a Lixeira. Nada é apagado de vez.
@@ -190,7 +390,8 @@ pub fn recycle(paths: &[PathBuf]) -> Result<()> {
     let _com = Com::new();
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-        op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT)?;
+        // Se o Windows for apagar de vez (arquivo grande demais para a Lixeira, por exemplo), ele avisa antes.
+        op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT)?;
         for p in paths {
             let n = wide(p);
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(n.as_ptr()), None)?;
@@ -206,6 +407,9 @@ pub fn recycle(paths: &[PathBuf]) -> Result<()> {
 
 /// Janela do Windows para escolher uma pasta.
 pub fn pick_folder(owner: Option<HWND>, title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    if apart("perguntaria", title.as_ref()) {
+        return None;
+    }
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
@@ -235,6 +439,10 @@ pub fn load_picture(path: &Path, max_w: u32, max_h: u32, id: u64) -> Result<(Pic
         let frame = dec.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
+        // Um arquivo pequeno pode dizer que é uma imagem imensa, só para travar quem abre.
+        if u64::from(w) * u64::from(h) > 250_000_000 {
+            return Err(windows::core::Error::new(E_ABORT, "imagem grande demais"));
+        }
         let k = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h)).min(1.0);
         let (tw, th) = (((f64::from(w) * k) as u32).max(1), ((f64::from(h) * k) as u32).max(1));
         let sc = f.CreateBitmapScaler()?;
@@ -314,6 +522,11 @@ pub fn is_free(dir: &Path) -> bool {
     }
 }
 
+/// O que for apagado aqui vai para a Lixeira?
+pub fn has_bin(p: &Path) -> bool {
+    p.ancestors().last().is_some_and(is_fixed)
+}
+
 /// Disco de verdade, que não é pen drive, CD nem pasta da rede?
 pub fn is_fixed(root: &Path) -> bool {
     let r = wide(root);
@@ -340,6 +553,9 @@ pub fn explorer_menu() -> bool {
 }
 
 pub fn set_explorer_menu(on: bool) -> Result<()> {
+    if apart("botão direito do Explorador", if on { "ligaria" } else { "desligaria" }.as_ref()) {
+        return Ok(());
+    }
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteTreeW, RegSetKeyValueW};
     let put = |key: &str, name: &str, v: &str| {
         let (k, n, d) = (wide(key), wide(name), wide(v));
@@ -447,6 +663,32 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert_eq!(size, (12, 7));
         assert_eq!(pic.px[0] & 0xFF_FFFF, 0xFF_6A2B, "as cores continuam no lugar");
+    }
+
+    #[test]
+    fn programa_do_windows_pelo_caminho_inteiro() {
+        for p in [system("cmd.exe"), system("curl.exe"), system("taskkill.exe"), system(r"WindowsPowerShell\v1.0\powershell.exe")] {
+            assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+        }
+        assert!(in_path("cmd.exe").is_some_and(|p| p.is_absolute()));
+        assert!(in_path("não-existe.exe").is_none());
+    }
+
+    #[test]
+    fn resumo_do_arquivo() {
+        // Valores publicados na norma do SHA-256.
+        assert_eq!(hex(&sha256(b"").unwrap()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(&sha256(b"abc").unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn o_que_roda_ao_abrir() {
+        for n in ["a.exe", "a.BAT", "a.js", "a.vbs", "a.ps1", "a.lnk", "a.msi", "a.py", "a.reg", "a.hta", "x.txt.scr", "a.exe.", "a.bat . "] {
+            assert!(runs(Path::new(n)), "{n}");
+        }
+        for n in ["a.txt", "a.png", "a.pdf", "a.md", "a.json", "LEIAME", "foto.exe.png"] {
+            assert!(!runs(Path::new(n)), "{n}");
+        }
     }
 
     #[test]

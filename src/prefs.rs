@@ -247,6 +247,11 @@ pub fn draw(a: &mut App, r: Rect, _focused: bool) {
             Err(e) => acts.add(move |a| a.bad(format!("O Windows não deixou mudar: {}", e.message()))),
         }
     }
+    let c = l.row(ui, "Atualizar o Turbo sozinho", "Olha uma vez por dia e deixa a versão nova pronta para a próxima vez que abrir", 60);
+    if switch(ui, c, set.updates) {
+        set.updates = !set.updates;
+        changed = true;
+    }
     l.y += ui.s(40);
     let total = l.y + off - r.y;
     if total != me.h {

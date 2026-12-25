@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/turbo.png" width="84" alt=""></p>
 <h1 align="center">Turbo</h1>
-<p align="center">Projetos, Git, terminal e editor num programa só.<br>Nativo do Windows, feito em Rust, um arquivo de 6,6 MB.</p>
+<p align="center">Projetos, Git, terminal e editor num programa só.<br>Nativo do Windows, feito em Rust, um arquivo de 7 MB.</p>
 <p align="center"><a href="https://github.com/JKVelto/turbo/releases/latest"><b>Baixar para Windows</b></a> &nbsp;·&nbsp; <a href="#atalhos">Atalhos</a> &nbsp;·&nbsp; <a href="#english">English</a></p>
 
 ![Um projeto aberto: mudanças do Git à esquerda, editor em cima e terminal embaixo](docs/projeto.png)
@@ -37,13 +37,23 @@ Cores para mais de vinte linguagens, procurar e trocar no arquivo, procurar no p
 
 | | |
 |---|---|
-| Tamanho | 6,6 MB, um arquivo, sem instalar mais nada junto |
+| Tamanho | 7 MB, um arquivo, sem instalar mais nada junto |
 | Abrir | cerca de 0,1 s |
-| Memória com um projeto e um terminal | 13 MB |
+| Memória com um projeto e um terminal | 14 MB |
 | 200 mil linhas despejadas no terminal | 1,3 s, sem travar a tela |
 | Parado | não gasta processador |
 
-Medido na versão 1.0, num Ryzen 5 7600X com Windows 11. A tela é desenhada pelo próprio programa, sem placa de vídeo, e só no pedaço que mudou.
+Medido na versão 1.1, num Ryzen 5 7600X com Windows 11. A tela é desenhada pelo próprio programa, sem placa de vídeo, e só no pedaço que mudou.
+
+## Segurança
+
+- Uma pasta que veio de fora (um .zip, um pen drive) pode trazer programas escondidos nos ajustes do Git. O Turbo mostra o projeto com eles desligados e, antes da primeira mudança, diz em português o que cada um faz e pergunta se você confia. Também não procura outro computador da rede por causa do que está escrito nela, o que entregaria o seu login do Windows.
+- Colar várias linhas no terminal e abrir um arquivo que roda (`.bat`, `.exe` e parecidos) pedem o seu ok.
+- O que você digitou e não salvou volta na abertura seguinte, mesmo que falte luz ou o Windows reinicie.
+- Uma vez por dia o Turbo olha a página de versões deste projeto. Se saiu uma nova, baixa, confere o resumo SHA-256, experimenta e deixa pronta para a próxima vez que você abrir.
+- Cada versão é compilada pelo próprio GitHub e tem uma prova pública de origem: `gh attestation verify Turbo.exe --repo JKVelto/turbo`.
+
+Achou uma falha? Veja como contar em [SECURITY.md](SECURITY.md).
 
 ## Instalar
 
@@ -53,7 +63,7 @@ Medido na versão 1.0, num Ryzen 5 7600X com Windows 11. A tela é desenhada pel
 
 Precisa do [Git para Windows](https://git-scm.com/download/win). Para clonar e publicar pelo menu, o Turbo usa o login do [GitHub CLI](https://cli.github.com) ou o que o Git já tem guardado. Foi feito para o Windows 10 (1809 ou mais novo) e o 11, e testado no 11.
 
-Os ajustes ficam em `%APPDATA%\Turbo`. O Turbo não coleta nada: só conversa com os seus repositórios. Por padrão ele confere as novidades do projeto aberto a cada 10 minutos, e isso se desliga nos ajustes.
+Os ajustes ficam em `%APPDATA%\Turbo`. O Turbo não coleta nada: conversa só com os seus repositórios e, uma vez por dia, com a página de versões dele mesmo, sem mandar nenhum dado seu. Por padrão ele também confere as novidades do projeto aberto a cada 10 minutos. As duas coisas se desligam nos ajustes.
 
 ## Atalhos
 
@@ -95,11 +105,12 @@ Quem quiser se achar no código pode começar por `src/app.rs` (o programa), `sr
 
 ## English
 
-Turbo is a small native Windows app that puts your projects, Git, terminals and a simple text editor in one window. It is written in Rust, ships as a single 6.6 MB file, opens in about 0.1 s and uses around 13 MB of memory. There is no web view and no GPU requirement.
+Turbo is a small native Windows app that puts your projects, Git, terminals and a simple text editor in one window. It is written in Rust, ships as a single 7 MB file, opens in about 0.1 s and uses around 14 MB of memory. There is no web view and no GPU requirement.
 
 - **Garage**: every repository on your machine in one list, with branch, changes, commits to pull and push. Fetch or pull all of them at once.
 - **Git**: fetch, pull, push, commit by file or by hunk, branches, stash, worktrees, history graph, side by side diffs and conflict resolution. It drives the Git you already have installed.
 - **Terminal**: PowerShell, Command Prompt, Git Bash and WSL through ConPTY, on top of Alacritty's terminal engine.
 - **Editor**: syntax colors, find and replace, search across the project. No autocomplete or extensions, on purpose.
+- **Safe by default**: a received folder never runs the hooks, filters or commands hidden in its Git settings until you say you trust it. Unsaved text survives a crash. Updates are checked once a day against the published SHA-256 and can be turned off.
 
 The interface is in Brazilian Portuguese. Download `Turbo.exe` from the [releases page](https://github.com/JKVelto/turbo/releases/latest), or build it with `cargo build --release`. Licensed under MIT.

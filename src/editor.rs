@@ -243,6 +243,16 @@ pub fn make_regex(q: &str, case: bool, word: bool, is_regex: bool) -> Option<Reg
     RegexBuilder::new(&p).case_insensitive(!case).size_limit(4 << 20).build().ok()
 }
 
+/// Grava por cima do que existe. Se falhar no meio, devolve o que havia.
+fn overwrite(p: &Path, b: &[u8]) -> std::io::Result<()> {
+    let old = std::fs::read(p).ok();
+    std::fs::write(p, b).inspect_err(|_| {
+        if let Some(o) = &old {
+            let _ = std::fs::write(p, o);
+        }
+    })
+}
+
 fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
     let m = std::fs::metadata(p).ok()?;
     Some((m.modified().ok()?, m.len()))
@@ -406,8 +416,11 @@ impl Editor {
             let _ = std::fs::create_dir_all(d);
         }
         let link = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink());
-        let r = if link { std::fs::write(&self.path, &b) } else { sys::write_atomic(&self.path, &b).or_else(|_| std::fs::write(&self.path, &b)) };
+        let r = if link { overwrite(&self.path, &b) } else { sys::write_atomic(&self.path, &b) };
+        // Pasta em que não dá para criar arquivo, ou arquivo aberto em outro programa: grava por cima. Disco cheio, não.
+        let r = r.or_else(|e| if e.kind() == std::io::ErrorKind::StorageFull { Err(e) } else { overwrite(&self.path, &b) });
         r.map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull => "O disco está cheio. Nada foi gravado, e o arquivo continua como estava".to_owned(),
             std::io::ErrorKind::PermissionDenied => "O Windows não deixou gravar: o arquivo está protegido ou aberto em outro programa".to_owned(),
             _ => format!("Não consegui gravar: {e}"),
         })?;
@@ -417,6 +430,12 @@ impl Editor {
         self.conflict = false;
         self.body = Body::Text;
         Ok(())
+    }
+
+    /// Põe de volta um texto que não chegou a ser salvo. O Ctrl+Z mostra como está no disco.
+    pub fn bring_back(&mut self, s: &str) {
+        self.body = Body::Text;
+        self.t.replace_all_text(s);
     }
 
     /// Versão do último commit, para marcar ao lado o que mudou.

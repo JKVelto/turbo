@@ -28,6 +28,11 @@ fn main() {
     let code = format!("{names}\npub static ICONS: [(&str, &str); {n}] = [\n{list}];\n");
     fs::write(Path::new(&out).join("icones.rs"), code).unwrap();
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // As bibliotecas do Windows só podem vir da pasta do Windows. Sem isto, um "dwmapi.dll" falso
+        // largado ao lado do Turbo.exe (na pasta Downloads, por exemplo) rodaria junto com o programa.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut r = winresource::WindowsResource::new();
         if Path::new("assets/turbo.ico").exists() {

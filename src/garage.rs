@@ -1021,7 +1021,7 @@ fn row(ui: &mut Ui, acts: &mut crate::pop::Acts, mem: &Memory, e: &Entry, b: Rec
                 let (mx, my) = (q.right(), q.bottom() + 2);
                 acts.add(move |a| match what {
                     0 => a.row_menu(mx, my, p, sort),
-                    1 => sys::open_external(&p),
+                    1 => sys::open_folder(&p),
                     2 => a.pin(p),
                     _ => start(a, vec![p], Vec::new(), late),
                 });
@@ -1137,7 +1137,7 @@ impl App {
         }
         m = m
             .item(if pinned { "Tirar do alto" } else { "Fixar no alto" }, "", icon::I_PIN, move |a| a.pin(p))
-            .item("Mostrar no Explorador", "", icon::I_FOLDER_SEARCH, move |_| sys::open_external(&a5))
+            .item("Mostrar no Explorador", "", icon::I_FOLDER_SEARCH, move |_| sys::open_folder(&a5))
             .item("Copiar caminho", "", icon::I_COPY, {
                 let q = a6.display().to_string();
                 move |_| sys::clipboard_set(&q)

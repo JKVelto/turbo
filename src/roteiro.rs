@@ -95,15 +95,18 @@ fn read_key(s: &str) -> Option<Key> {
 
 struct Play {
     a: App,
-    /// Quanto tempo cada volta do programa levou.
-    laps: Vec<Duration>,
+    /// Quanto tempo cada volta do programa levou, e em que linha do roteiro.
+    laps: Vec<(Duration, usize)>,
+    line: usize,
+    /// Segue sem esperar a tela assentar, para pegar um trabalho no meio.
+    hasty: bool,
 }
 
 impl Play {
     fn turn(&mut self, evs: Vec<Ev>) {
         let t = Instant::now();
         self.a.run(evs);
-        self.laps.push(t.elapsed());
+        self.laps.push((t.elapsed(), self.line));
     }
 
     /// Deixa o programa trabalhar por um tempo.
@@ -117,6 +120,9 @@ impl Play {
 
     /// Espera as tarefas de fundo terminarem e a tela assentar.
     fn settle(&mut self) {
+        if self.hasty {
+            return;
+        }
         let end = Instant::now() + Duration::from_secs(20);
         let mut calm = 0;
         while calm < 3 && Instant::now() < end {
@@ -171,6 +177,13 @@ impl Play {
             "abrir" => {
                 self.a.open_path(arg(1));
                 self.settle();
+            }
+            // "ja clicar ..." faz e segue na hora.
+            "ja" => {
+                self.hasty = true;
+                let r = self.step(&line.trim_start()["ja".len()..]);
+                self.hasty = false;
+                return r;
             }
             "esperar" => self.wait(num(1, 300) as u64),
             "assentar" => self.settle(),
@@ -246,14 +259,16 @@ impl Play {
             "ritmo" => {
                 self.laps.sort_unstable();
                 let n = self.laps.len().max(1);
-                let ms = |d: Option<&Duration>| d.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-                let sum: Duration = self.laps.iter().sum();
+                let ms = |i: usize| self.laps.get(i).map_or(0.0, |d| d.0.as_secs_f64() * 1000.0);
+                let sum: Duration = self.laps.iter().map(|l| l.0).sum();
                 println!(
                     "ritmo: {n} voltas, média {:.2} ms, 99% até {:.2} ms, pior {:.2} ms",
                     sum.as_secs_f64() * 1000.0 / n as f64,
-                    ms(self.laps.get(n * 99 / 100)),
-                    ms(self.laps.last())
+                    ms(n * 99 / 100),
+                    ms(n - 1)
                 );
+                let worst: Vec<String> = self.laps.iter().rev().take(5).map(|(d, l)| format!("{:.0} ms na linha {l}", d.as_secs_f64() * 1000.0)).collect();
+                println!("as mais lentas: {}", worst.join(", "));
                 self.laps.clear();
             }
             "mover" => {
@@ -320,17 +335,25 @@ pub fn run(file: &str) -> i32 {
             return 2;
         }
     };
-    sys::clipboard_apart();
+    sys::stay_apart();
     let mut a = App::new(ui, 1.0, true);
     a.ui.log = Some(Vec::new());
     a.start(&[]);
-    let mut p = Play { a, laps: Vec::new() };
+    let mut p = Play { a, laps: Vec::new(), line: 0, hasty: false };
     p.turn(Vec::new());
+    let code = play(&mut p, &text);
+    p.a.spaces.clear();
+    crate::term::farewell();
+    code
+}
+
+fn play(p: &mut Play, text: &str) -> i32 {
     for (n, l) in text.lines().enumerate() {
         let l = l.trim();
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
+        p.line = n + 1;
         if let Err(e) = p.step(l) {
             eprintln!("linha {}: {l}\n  {e}", n + 1);
             let shot = std::env::temp_dir().join("turbo-roteiro-parou.png");

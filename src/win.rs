@@ -730,6 +730,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         && let Some(a) = a.as_mut()
                     {
                         a.save_state();
+                        a.keep_drafts();
+                        a.wind_down();
                     }
                 });
                 LRESULT(0)

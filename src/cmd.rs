@@ -138,6 +138,7 @@ pub static CMDS: &[Cmd] = cmds![
     "Tamanho normal", I_ROTATE_CCW, [(k('0'), C)], true, always, |a| a.zoom(0);
     "Tela cheia", I_MAXIMIZE_2, [(vk::F11, 0)], true, always, |_| win::toggle_full();
     "Ajustes", I_SETTINGS, [(vk::COMMA, C)], true, always, prefs::enter;
+    "Procurar versão nova do Turbo", I_REFRESH_CW, [], true, always, |a| a.look_for_update(true);
     "Sobre o Turbo", I_INFO, [], true, always, App::about;
     "Abrir o arquivo de ajustes", I_FILE_TEXT, [], false, open, |a| {
         a.set.save();

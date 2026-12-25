@@ -1,6 +1,6 @@
 [package]
 name = "turbo"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Projetos, Git, terminal e editor num programa só, leve e sem navegador por dentro"
@@ -33,6 +33,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Globalization",
     "Win32_System_Com",
@@ -42,6 +43,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

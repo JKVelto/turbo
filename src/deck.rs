@@ -5,7 +5,8 @@ use crate::cmd;
 use crate::diffview::What;
 use crate::editor;
 use crate::geom::{Color, Rect, with_alpha};
-use crate::git::{self, Kind};
+use crate::git::{self, Fix, Kind};
+use crate::guard;
 use crate::icon::{self, Icon};
 use crate::pop::Menu;
 use crate::space::{Body, Space};
@@ -422,7 +423,7 @@ fn edit_menu(x: i32, y: i32, sel: bool, wrap: Option<bool>, changed: Option<Stri
     m.sep()
         .item("Copiar caminho", "", icon::I_COPY, move |_| sys::clipboard_set(&p1))
         .item("Mostrar no Explorador", "", icon::I_FOLDER_SEARCH, move |_| sys::reveal(&p2))
-        .item("Abrir com o programa padrão", "", icon::I_EXTERNAL_LINK, move |_| sys::open_external(&p3))
+        .item("Abrir com o programa padrão", "", icon::I_EXTERNAL_LINK, move |a| a.open_outside(p3))
 }
 
 // ---- terminais ----
@@ -432,7 +433,9 @@ fn terminals(cx: &mut Ctx, s: &mut Space, mut r: Rect) {
     s.term_rect = r;
     if !s.term_born {
         s.term_born = true;
-        if s.terms.is_empty() {
+        // Muito terminal enfeitado chama o git sozinho para mostrar o ramo, e lá as travas daqui não valem.
+        s.term_held = s.terms.is_empty() && !guard::pending(&s.path).is_empty();
+        if s.terms.is_empty() && !s.term_held {
             cx.acts.add(|a| {
                 let was = a.focus;
                 a.new_terminal(None, None, None);
@@ -558,6 +561,15 @@ fn terminals(cx: &mut Ctx, s: &mut Space, mut r: Rect) {
     let on = s.term;
     let Some(term) = s.terms.get_mut(on) else {
         ui.g.rect(r, t.paper);
+        if s.term_held {
+            let (id, b) = (s.id, r.cut_top(ui.s(38)));
+            let msg = "O terminal espera você dizer se confia neste projeto";
+            match banner(ui, b, icon::I_TRIANGLE_EXCLAMATION_POINT, t.warn, msg, &["Ver e decidir", "Abrir assim mesmo"]) {
+                Some(0) => cx.acts.add(move |a| a.mend(id, Fix::Rely)),
+                Some(_) => cx.acts.add(|a| a.new_terminal(None, None, None)),
+                None => {}
+            }
+        }
         return;
     };
     let ended = term.exited();
@@ -578,6 +590,10 @@ fn terminals(cx: &mut Ctx, s: &mut Space, mut r: Rect) {
         }
     } else if focused {
         term.keys(&mut ui.inp);
+    }
+    if let Some(s) = term.held() {
+        let id = term.id;
+        cx.acts.add(move |a| a.ask_paste(id, s));
     }
     match term.draw(ui, r, focused, size) {
         Asked::Nothing => {}

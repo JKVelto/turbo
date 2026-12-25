@@ -1,34 +1,82 @@
 # Marcou uma versão (git tag v1.2.3 e push): compila aqui e publica o Turbo.exe na página de versões.
+#
+# São duas etapas de propósito. Quem compila roda código de terceiros (as bibliotecas), então não recebe permissão de
+# mexer em nada. Quem publica tem a permissão, mas só recebe o arquivo pronto e não roda nada do projeto.
+#
+# Versão publicada não se troca nem se apaga. Por isso existe o ensaio (gh workflow run versao.yml): faz tudo igual, mas
+# no fim só monta um rascunho da página e joga fora.
 name: Versão
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  versao:
+  compilar:
     runs-on: windows-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: A marca bate com a versão do programa?
-        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+        run: |
+          v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$v" = "$GITHUB_REF_NAME"; fi
+          test -f "notas/$v.md"
+          echo "VERSAO=$v" >> "$GITHUB_ENV"
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - name: Conferência do arquivo
-        run: cd target/release && sha256sum Turbo.exe | tee Turbo.exe.sha256
+      - name: O programa pronto abre e diz a versão certa?
+        run: test "v$(target/release/Turbo.exe --versao | tr -d '\r')" = "$VERSAO"
+      - name: Separa o que vai para a página
+        run: mkdir saida && cp target/release/Turbo.exe saida/ && cp "notas/$VERSAO.md" saida/notas.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: turbo
+          path: saida/
+          if-no-files-found: error
+          retention-days: 7
+
+  publicar:
+    needs: compilar
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: turbo
+          path: saida
+      - name: Resumo do arquivo
+        working-directory: saida
+        run: sha256sum Turbo.exe | tee Turbo.exe.sha256
+      # Prova pública, assinada pelo GitHub, de que este arquivo saiu deste código. Para conferir em casa:
+      # gh attestation verify Turbo.exe --repo JKVelto/turbo
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: saida/Turbo.exe
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          notas="notas/$GITHUB_REF_NAME.md"
-          if [ -f "$notas" ]; then set -- --notes-file "$notas"; else set -- --generate-notes; fi
-          gh release create "$GITHUB_REF_NAME" --title "Turbo ${GITHUB_REF_NAME#v}" "$@" \
-            target/release/Turbo.exe target/release/Turbo.exe.sha256
+          set -- --notes-file saida/notas.md saida/Turbo.exe saida/Turbo.exe.sha256
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Turbo ${GITHUB_REF_NAME#v}" "$@"
+          else
+            gh release create "ensaio-$GITHUB_RUN_ID" --draft --title "Ensaio" "$@"
+            gh release delete "ensaio-$GITHUB_RUN_ID" --yes
+          fi

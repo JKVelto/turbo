@@ -14,18 +14,19 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term as Grid, TermMode};
 use alacritty_terminal::vte::ansi::{Color as Tint, CursorShape, NamedColor, Processor, Rgb};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Console::*;
+use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::*;
 use windows::core::{PCWSTR, PWSTR};
@@ -41,28 +42,58 @@ pub struct Shell {
 /// Os terminais instalados neste computador. O primeiro é o padrão.
 pub fn shells() -> Vec<Shell> {
     let mut v = Vec::new();
-    let mut add = |name: &str, cmd: String| v.push(Shell { name: name.into(), cmd });
-    add("PowerShell", "powershell.exe -NoLogo".into());
-    if let Some(p) = in_path("pwsh.exe") {
-        add("PowerShell 7", format!("\"{}\" -NoLogo", p.display()));
+    let mut add = |name: &str, exe: PathBuf, args: &str| v.push(Shell { name: name.into(), cmd: format!("\"{}\"{args}", exe.display()) });
+    add("PowerShell", sys::system(r"WindowsPowerShell\v1.0\powershell.exe"), " -NoLogo");
+    if let Some(p) = sys::installed("pwsh.exe", r"PowerShell\7\pwsh.exe") {
+        add("PowerShell 7", p, " -NoLogo");
     }
-    add("Prompt de Comando", "cmd.exe".into());
-    let git_bash = in_path("git.exe")
-        .and_then(|g| Some(g.parent()?.parent()?.join("bin\\bash.exe")))
-        .filter(|p| p.exists())
-        .or_else(|| Some(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")).filter(|p| p.exists()));
+    add("Prompt de Comando", sys::system("cmd.exe"), "");
+    // O git pode ser achado em Git\cmd ou em Git\mingw64\bin.
+    let git_bash =
+        sys::installed("git.exe", r"Git\cmd\git.exe").and_then(|g| g.ancestors().skip(1).take(3).map(|d| d.join(r"bin\bash.exe")).find(|p| p.is_file()));
     if let Some(p) = git_bash {
-        add("Git Bash", format!("\"{}\" --login -i", p.display()));
+        add("Git Bash", p, " --login -i");
     }
-    if in_path("wsl.exe").is_some() {
-        add("Linux (WSL)", "wsl.exe".into());
+    if let Some(p) = Some(sys::system("wsl.exe")).filter(|p| p.is_file()).or_else(|| sys::in_path("wsl.exe")) {
+        add("Linux (WSL)", p, "");
     }
     v
 }
 
-pub fn in_path(exe: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
+/// O que vai ser colado, sem as teclas de controle que podem vir escondidas no meio do texto copiado: com elas, um site
+/// conseguiria sair da colagem e mandar o terminal rodar o que quisesse.
+fn clean_paste(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r").chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\t')).collect()
+}
+
+/// Quem está recebendo sabe reconhecer uma colagem? No Prompt e no PowerShell parados, não: ali cada linha roda assim que
+/// entra. E um arquivo malicioso, só de ser mostrado na tela, consegue deixar ligado o aviso de que sabem.
+fn knows_paste(mode: TermMode, shell: &str, running: bool) -> bool {
+    let low = shell.to_lowercase();
+    let bare = !running && ["cmd.exe", "powershell.exe", "pwsh.exe"].iter().any(|s| low.contains(s));
+    mode.contains(TermMode::BRACKETED_PASTE) && !bare
+}
+
+/// Caminho pronto para ser um argumento só, sem o terminal interpretar nada do nome.
+fn quoted(p: &str, shell: &str) -> String {
+    if shell.contains("bash.exe") || shell.contains("wsl.exe") {
+        return format!("'{}'", p.replace('\'', r"'\''"));
+    }
+    if p.chars().all(|c| c.is_alphanumeric() || r"\/:._-+~".contains(c)) {
+        return p.to_owned();
+    }
+    if shell.contains("cmd.exe") {
+        return format!("\"{p}\"");
+    }
+    // Para o PowerShell, as aspas curvas também abrem e fecham um texto. Dobradas, contam como letra.
+    let mut out = String::from("'");
+    for c in p.chars() {
+        out.push(c);
+        if "'‘’‚‛".contains(c) {
+            out.push(c);
+        }
+    }
+    out + "'"
 }
 
 // ---- ligação com o Windows ----
@@ -122,7 +153,66 @@ fn environment() -> Vec<u16> {
     out
 }
 
+/// Quantos terminais ainda têm o programa deles aberto.
+static ALIVE: AtomicU32 = AtomicU32::new(0);
+
+/// O PowerShell que vem no Windows grava o histórico de comandos com uma trava que todos os terminais dividem. Se um deles
+/// é encerrado bem nessa hora, o próximo que pega a trava não solta mais (defeito do PSReadLine 2.0), e cada comando nos
+/// outros passa a demorar um segundo. Aqui o Turbo pega a trava que ficou largada e solta direito, antes que isso aconteça.
+fn free_history() {
+    if let Some(d) = std::env::var_os("APPDATA") {
+        free_lock(&history_lock(&format!(r"{}\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt", d.display())));
+    }
+}
+
+/// O nome que o PowerShell dá à trava, a partir do arquivo do histórico.
+fn history_lock(file: &str) -> String {
+    let sum = file.to_lowercase().encode_utf16().flat_map(u16::to_le_bytes).fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("PSReadLineHistoryFile_{sum}")
+}
+
+fn free_lock(name: &str) {
+    let n = wide(name);
+    unsafe {
+        // Sem ninguém usando, ela nem existe.
+        let Ok(h) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE, false, PCWSTR(n.as_ptr())) else { return };
+        if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+            let _ = ReleaseMutex(h);
+        }
+        let _ = CloseHandle(h);
+    }
+}
+
+/// Prende o terminal ao Turbo: se o Turbo cair ou fechar, o Windows encerra o terminal junto. Sem isto, um que acabou de
+/// nascer não recebia o aviso e ficava rodando sem janela. O que for aberto de dentro dele (navegador, editor) não entra
+/// nessa conta e continua aberto.
+fn tie(process: HANDLE) {
+    static JOB: OnceLock<isize> = OnceLock::new();
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let Ok(j) = CreateJobObjectW(None, None) else { return 0 };
+            let mut i = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            let ok = SetInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of_val(&i) as u32);
+            if ok.is_ok() { j.0 as isize } else { 0 }
+        });
+        if job != 0 {
+            let _ = AssignProcessToJobObject(HANDLE(job as *mut _), process);
+        }
+    }
+}
+
+/// O Turbo está saindo: dá tempo de os terminais fecharem, para nenhum deixar a trava largada.
+pub fn farewell() {
+    let end = Instant::now() + Duration::from_secs(1);
+    while ALIVE.load(Ordering::Acquire) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    free_history();
+}
+
 fn open_pty(cmd: &str, cwd: &Path, cols: u16, rows: u16) -> Result<(Pty, File, File), String> {
+    free_history();
     unsafe {
         let (mut in_r, mut in_w, mut out_r, mut out_w) = (HANDLE::default(), HANDLE::default(), HANDLE::default(), HANDLE::default());
         CreatePipe(&mut in_r, &mut in_w, None, 0).map_err(os)?;
@@ -164,6 +254,7 @@ fn open_pty(cmd: &str, cwd: &Path, cols: u16, rows: u16) -> Result<(Pty, File, F
             )?;
             DeleteProcThreadAttributeList(list);
             let _ = CloseHandle(pi.hThread);
+            tie(pi.hProcess);
             Ok(pi)
         })();
         match run {
@@ -256,6 +347,8 @@ pub struct Term {
     used: Cell<bool>,
     shared: Arc<Shared>,
     tx: Sender<Vec<u8>>,
+    /// O programa do terminal, para encerrar se ele não sair por bem.
+    process: Option<OwnedHandle>,
     con: HPCON,
     cols: usize,
     rows: usize,
@@ -266,6 +359,8 @@ pub struct Term {
     wheel: f32,
     legible: HashMap<(Color, Color), Color>,
     sc: Scroll,
+    /// Colagem de várias linhas esperando o ok.
+    held: RefCell<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +368,8 @@ pub struct Link {
     pub text: String,
     /// Endereço de internet; se não, é um arquivo.
     pub web: bool,
+    /// O endereço está por trás de outro texto.
+    hidden: bool,
     from: Point,
     to: Point,
 }
@@ -337,6 +434,8 @@ impl Term {
                         let g = grid.grid_mut();
                         if g.history_size() == 1 && g[Line(-1)].is_clear() {
                             g.clear_history();
+                            // Junto com essa linha vieram mil de reserva. Terminal parado não precisa de 4 MB.
+                            g.truncate();
                         }
                     }
                     let evs = std::mem::take(&mut *lock(&events));
@@ -348,17 +447,22 @@ impl Term {
                 }
             }),
         )?;
-        let (sh, con, process) = (shared.clone(), pty.con.0, pty.process.0 as isize);
+        let process = unsafe { OwnedHandle::from_raw_handle(pty.process.0) };
+        let twin = process.try_clone().ok();
+        let (sh, con) = (shared.clone(), pty.con.0);
+        ALIVE.fetch_add(1, Ordering::AcqRel);
         spawn(
             "terminal: fim",
             Box::new(move || unsafe {
-                let p = HANDLE(process as *mut _);
+                let p = HANDLE(process.as_raw_handle());
                 if WaitForSingleObject(p, INFINITE) == WAIT_OBJECT_0 {
                     let mut code = 0;
                     let _ = GetExitCodeProcess(p, &mut code);
                     *lock(&sh.exit) = Some(code);
                 }
-                let _ = CloseHandle(p);
+                drop(process);
+                free_history();
+                ALIVE.fetch_sub(1, Ordering::AcqRel);
                 if !sh.closed.swap(true, Ordering::AcqRel) {
                     ClosePseudoConsole(HPCON(con));
                 }
@@ -381,6 +485,7 @@ impl Term {
             used: Cell::new(false),
             shared,
             tx,
+            process: twin,
             con: pty.con,
             cols,
             rows,
@@ -390,6 +495,7 @@ impl Term {
             wheel: 0.0,
             legible: HashMap::new(),
             sc: Scroll::default(),
+            held: RefCell::new(None),
         })
     }
 
@@ -412,12 +518,13 @@ impl Term {
     }
 
     /// Recolhe título, sino e cópias pedidas pelos programas. Devolve se tocou o sino agora.
-    pub fn collect(&mut self, visible: bool) -> bool {
+    /// `here`: a pessoa está com este terminal à frente. Só assim um programa pode trocar o que ela tem copiado.
+    pub fn collect(&mut self, visible: bool, here: bool) -> bool {
         let n = std::mem::take(&mut *lock(&self.shared.news));
         if let Some(t) = n.title {
             self.title = t;
         }
-        if let Some(c) = n.copy {
+        if let Some(c) = n.copy.filter(|_| here) {
             sys::clipboard_set(&c);
         }
         let beat = self.shared.beat.load(Ordering::Acquire);
@@ -449,15 +556,34 @@ impl Term {
     }
 
     pub fn paste(&self, s: &str) {
-        let s = s.replace("\r\n", "\n").replace('\n', "\r");
-        self.unscroll();
-        if lock(&self.shared.core).grid.mode().contains(TermMode::BRACKETED_PASTE) {
-            // Sem as marcas de fim dentro do texto, para ninguém escapar da colagem.
-            let s = s.replace('\x1b', "");
+        let s = clean_paste(s);
+        let mode = *lock(&self.shared.core).grid.mode();
+        if knows_paste(mode, &self.shell.cmd, self.child.is_some()) {
+            // O programa sabe que é uma colagem e não roda nada antes do Enter.
+            self.unscroll();
             self.write(format!("\x1b[200~{s}\x1b[201~"));
-        } else {
-            self.write(s);
+            return;
         }
+        // Aqui cada quebra de linha vale como um Enter. Uma linha só fica à espera da pessoa.
+        let one = s.trim_end_matches('\r');
+        if one.contains('\r') && !mode.contains(TermMode::ALT_SCREEN) {
+            *self.held.borrow_mut() = Some(s);
+            return;
+        }
+        self.unscroll();
+        self.write(one);
+    }
+
+    /// Colagem de várias linhas que precisa do ok, se houver.
+    pub fn held(&self) -> Option<String> {
+        self.held.borrow_mut().take()
+    }
+    /// A pessoa viu as linhas e quer colar.
+    pub fn paste_lines(&self, s: String) {
+        self.unscroll();
+        // O programa que recebe pode ter acabado de abrir quando ela colou.
+        let mode = *lock(&self.shared.core).grid.mode();
+        self.write(if knows_paste(mode, &self.shell.cmd, self.child.is_some()) { format!("\x1b[200~{s}\x1b[201~") } else { s });
     }
 
     pub fn copy(&self) -> bool {
@@ -575,13 +701,7 @@ impl Term {
     }
     /// Caminhos de arquivos, com aspas quando têm espaço.
     pub fn paste_paths(&self, v: &[PathBuf]) {
-        let s: Vec<String> = v
-            .iter()
-            .map(|p| {
-                let p = p.display().to_string();
-                if p.contains([' ', '(', '&']) { format!("\"{p}\"") } else { p }
-            })
-            .collect();
+        let s: Vec<String> = v.iter().map(|p| quoted(&p.display().to_string(), &self.shell.cmd.to_lowercase())).collect();
         self.paste(&s.join(" "));
     }
 
@@ -629,8 +749,12 @@ impl Term {
         ui.g.push_clip(r);
         let asked = self.mouse(ui, r, area, cw, lh);
         let link = if ui.inp.mods.ctrl && ui.over(r) { self.link_under(ui, area, cw, lh) } else { None };
-        if link.is_some() {
+        if let Some(l) = &link {
             ui.cursor = Cursor::Hand;
+            if l.hidden {
+                // O texto na tela pode dizer uma coisa e o endereço ser outro: mostra para onde vai de verdade.
+                ui.tip(Rect::new(ui.inp.mx, ui.inp.my, 1, 1), &l.text, "");
+            }
         } else if ui.over(r) {
             ui.cursor = Cursor::Text;
         }
@@ -906,7 +1030,7 @@ impl Term {
         let g = c.grid.grid();
         let p = Point::new(Line(row as i32 - g.display_offset() as i32), Column(col));
         if let Some(h) = g[p].hyperlink() {
-            return Some(Link { text: h.uri().to_owned(), web: true, from: p, to: p });
+            return Some(Link { text: h.uri().to_owned(), web: true, hidden: true, from: p, to: p });
         }
         // Junta as linhas que o terminal quebrou por falta de espaço.
         let last = c.grid.last_column();
@@ -929,7 +1053,7 @@ impl Term {
         }
         let at = chars.iter().position(|c| c.1 == p)?;
         let (from, to, text, web) = find_link(&chars.iter().map(|c| c.0).collect::<Vec<_>>(), at)?;
-        Some(Link { text, web, from: chars[from].1, to: chars[to].1 })
+        Some(Link { text, web, hidden: false, from: chars[from].1, to: chars[to].1 })
     }
 }
 
@@ -1029,9 +1153,17 @@ fn measure(g: &Grid<Ear>, cols: usize) -> (usize, usize) {
 impl Drop for Term {
     fn drop(&mut self) {
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
-            let con = self.con.0;
+            let (con, process) = (self.con.0, self.process.take());
             // Fechar espera os programas de dentro saírem; não pode segurar a tela.
-            std::thread::spawn(move || unsafe { ClosePseudoConsole(HPCON(con)) });
+            std::thread::spawn(move || unsafe {
+                ClosePseudoConsole(HPCON(con));
+                // O Windows dá cinco segundos para eles se despedirem. Quem nem soube do aviso termina aqui.
+                if let Some(p) = process
+                    && WaitForSingleObject(HANDLE(p.as_raw_handle()), 6000) != WAIT_OBJECT_0
+                {
+                    let _ = TerminateProcess(HANDLE(p.as_raw_handle()), 1);
+                }
+            });
         }
     }
 }
@@ -1344,6 +1476,49 @@ mod tests {
         Key { vk: v, m: Mods { ctrl, shift, alt } }
     }
 
+    /// O número veio do próprio PowerShell, perguntado sobre este mesmo caminho.
+    #[test]
+    fn colagem_so_vai_direto_para_quem_sabe_o_que_ela_e() {
+        let on = TermMode::BRACKETED_PASTE | TermMode::SHOW_CURSOR;
+        for s in [r"C:\Windows\System32\cmd.exe", r#""C:\...\PowerShell.exe" -NoLogo"#, "pwsh.exe"] {
+            assert!(!knows_paste(on, s, false), "{s} parado");
+            assert!(knows_paste(on, s, true), "um programa aberto dentro de {s}");
+        }
+        assert!(knows_paste(on, r#""C:\Program Files\Git\bin\bash.exe" -li"#, false));
+        assert!(!knows_paste(TermMode::SHOW_CURSOR, "bash.exe", true));
+    }
+
+    #[test]
+    fn nome_da_trava_do_historico() {
+        assert_eq!(history_lock(r"C:\Users\CONCEIÇÃO\Hist.txt"), "PSReadLineHistoryFile_166602164");
+    }
+
+    /// Um terminal encerrado no meio larga a trava. Quem vem depois precisa achar tudo normal.
+    #[test]
+    fn solta_a_trava_que_ficou_largada() {
+        let name = format!("turbo-teste-trava-{}", std::process::id());
+        // Cada volta é um fio novo, como se fosse outro programa. "keep" termina sem soltar.
+        let take = |keep: bool| {
+            let n = wide(&name);
+            std::thread::spawn(move || unsafe {
+                let h = CreateMutexW(None, false, PCWSTR(n.as_ptr())).unwrap();
+                let r = WaitForSingleObject(h, 0);
+                if !keep {
+                    let _ = ReleaseMutex(h);
+                    let _ = CloseHandle(h);
+                }
+                r
+            })
+            .join()
+            .unwrap()
+        };
+        free_lock(&name);
+        assert_eq!(take(true), WAIT_OBJECT_0);
+        assert_eq!(take(true), WAIT_ABANDONED, "sem ninguém cuidando, o próximo recebe a trava estragada");
+        free_lock(&name);
+        assert_eq!(take(false), WAIT_OBJECT_0);
+    }
+
     #[test]
     fn teclas_viram_os_codigos_certos() {
         let n = TermMode::empty();
@@ -1358,6 +1533,44 @@ mod tests {
         assert_eq!(e(key(0x74, false, false, false), n), "\x1b[15~");
         assert_eq!(e(key(vk::TAB, false, true, false), n), "\x1b[Z");
         assert!(encode(key(u16::from(b'A'), false, false, false), n).is_none(), "letra comum vem como texto");
+    }
+
+    #[test]
+    fn nome_de_arquivo_nao_escapa_das_aspas() {
+        let (ps, cmd, bash) = (r"c:\windows\system32\windowspowershell\v1.0\powershell.exe -nologo", r"c:\windows\system32\cmd.exe", r"c:\git\bin\bash.exe -l");
+        for s in [ps, cmd] {
+            assert_eq!(quoted(r"D:\pasta\ação-1.txt", s), r"D:\pasta\ação-1.txt", "sem nada especial, sem aspas");
+        }
+        assert_eq!(quoted(r"D:\a b\$(calc) & c.txt", ps), r"'D:\a b\$(calc) & c.txt'");
+        assert_eq!(quoted("D:\\a”;calc;“.txt", ps), "'D:\\a”;calc;“.txt'");
+        assert_eq!(quoted("D:\\a’;calc;'b.txt", ps), "'D:\\a’’;calc;''b.txt'");
+        assert_eq!(quoted(r"D:\a & calc.txt", cmd), "\"D:\\a & calc.txt\"");
+        assert_eq!(quoted(r"D:\a'$(calc)'.txt", bash), r"'D:\a'\''$(calc)'\''.txt'");
+    }
+
+    /// Pergunta a cada terminal de verdade o que ele entendeu.
+    #[test]
+    fn terminais_leem_o_nome_inteiro() {
+        let name = "a ’;echo x;‘ ” $(echo y) & 'z' %OS% `t.txt";
+        let ps = sys::system(r"WindowsPowerShell\v1.0\powershell.exe");
+        // Pela entrada, como quem digita. Os códigos evitam depender da página de letras do console.
+        let line = format!("[string]::Join(',', ({} | % {{ $_.ToCharArray() | % {{ [int]$_ }} }}))", quoted(name, "powershell.exe"));
+        let wide: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let o = sys::command(&ps).args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &base64(&wide)]).output().unwrap();
+        let want = name.encode_utf16().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), want);
+    }
+
+    fn base64(b: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in b.chunks(3) {
+            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                out.push(if i > c.len() { '=' } else { A[(n >> (18 - 6 * i)) as usize & 63] as char });
+            }
+        }
+        out
     }
 
     #[test]

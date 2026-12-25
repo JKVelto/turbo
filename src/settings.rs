@@ -29,6 +29,10 @@ pub struct Settings {
     pub term_side: bool,
     /// Pastas onde ficam os projetos.
     pub folders: Vec<PathBuf>,
+    /// Procurar versão nova do Turbo e deixar pronta.
+    pub updates: bool,
+    /// Projetos que podem rodar os programas que trazem. Quem escreve e lê é o `guard`.
+    pub trusted: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -44,6 +48,8 @@ impl Default for Settings {
             rebase: false,
             term_side: false,
             folders: Vec::new(),
+            updates: true,
+            trusted: BTreeMap::new(),
         }
     }
 }
@@ -89,7 +95,15 @@ impl Settings {
             auto_fetch: v["fetch_automatico_minutos"].as_u64().map_or(d.auto_fetch, |n| n.min(1440) as u32),
             rebase: flag("pull_com_rebase", d.rebase),
             term_side: flag("terminal_ao_lado", d.term_side),
-            folders: v["pastas_de_projetos"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect()).unwrap_or_default(),
+            folders: paths(&v["pastas_de_projetos"]),
+            updates: flag("atualizar_sozinho", d.updates),
+            trusted: v["projetos_confiados"]
+                .as_object()
+                .map(|o| {
+                    let marks = |m: &Value| m.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                    o.iter().map(|(k, m)| (k.clone(), marks(m))).collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -105,6 +119,8 @@ impl Settings {
             "fetch_automatico_minutos": self.auto_fetch,
             "pull_com_rebase": self.rebase,
             "pastas_de_projetos": self.folders,
+            "atualizar_sozinho": self.updates,
+            "projetos_confiados": self.trusted,
         })
     }
 
@@ -142,6 +158,10 @@ pub struct Memory {
     /// Mais recente primeiro.
     pub recent: Vec<PathBuf>,
     pub pinned: Vec<PathBuf>,
+    /// Quando procurou versão nova do Turbo pela última vez.
+    pub looked: i64,
+    /// Versão que abriu da última vez.
+    pub version: String,
     /// Cor de cada projeto, como a de uma equipe: a primeira que ele ganhou fica para sempre.
     tints: BTreeMap<String, u8>,
 }
@@ -158,6 +178,8 @@ impl Default for Memory {
             term_share: 0.42,
             recent: Vec::new(),
             pinned: Vec::new(),
+            looked: 0,
+            version: String::new(),
             tints: BTreeMap::new(),
         }
     }
@@ -198,6 +220,8 @@ impl Memory {
             term_share: v["terminal_parte"].as_f64().map_or(d.term_share, |n| (n as f32).clamp(0.1, 0.9)),
             recent: paths(&v["recentes"]),
             pinned: paths(&v["fixados"]),
+            looked: v["versao_procurada_em"].as_i64().unwrap_or(0),
+            version: v["versao"].as_str().unwrap_or_default().to_owned(),
             tints: v["cores"].as_object().map(|o| o.iter().filter_map(|(k, n)| Some((k.clone(), n.as_u64()? as u8 % TINTS))).collect()).unwrap_or_default(),
         }
     }
@@ -217,6 +241,8 @@ impl Memory {
         m.insert("terminal_parte".into(), json!(round(self.term_share)));
         m.insert("recentes".into(), json!(self.recent));
         m.insert("fixados".into(), json!(self.pinned));
+        m.insert("versao_procurada_em".into(), json!(self.looked));
+        m.insert("versao".into(), json!(self.version));
         m.insert("cores".into(), json!(self.tints));
         Value::Object(m)
     }
@@ -255,9 +281,10 @@ mod tests {
 
     #[test]
     fn vai_e_volta() {
-        let s = Settings { mode: Mode::Dark, zoom: 1.25, folders: vec![r"D:\Ção".into()], split_diff: false, ..Default::default() };
+        let trusted = BTreeMap::from([(r"d:\x\.git".to_owned(), vec!["core.hookspath#ab".to_owned()])]);
+        let s = Settings { mode: Mode::Dark, zoom: 1.25, folders: vec![r"D:\Ção".into()], split_diff: false, updates: false, trusted, ..Default::default() };
         assert_eq!(Settings::from(&s.json()), s);
-        let mut m = Memory { window: Some((-5, 1, 900, 700, true)), current: 1, ..Default::default() };
+        let mut m = Memory { window: Some((-5, 1, 900, 700, true)), current: 1, looked: 5, version: "1.0.0".into(), ..Default::default() };
         m.projects = vec![Project { path: r"C:\a b".into(), files: vec!["x.md".into()], active: 0 }];
         m.touch(Path::new("a"));
         m.touch(Path::new("b"));

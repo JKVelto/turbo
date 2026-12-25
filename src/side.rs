@@ -4,6 +4,7 @@ use crate::app::{App, Ctx, Focus};
 use crate::diffview::What;
 use crate::geom::{Color, Rect, with_alpha};
 use crate::git::{self, Change, Commit, Kind, Midway, Staged, Status};
+use crate::guard;
 use crate::icon::{self, Icon};
 use crate::pop::{Menu, Modal};
 use crate::space::{Repo, Space, mend_label};
@@ -532,7 +533,7 @@ fn file_row(ui: &mut Ui, acts: &mut crate::pop::Acts, repo: &mut Repo, n: usize,
     if ui.right_clicked(b) {
         repo.sel = Some(f.path.clone());
         let (x, y) = (ui.inp.mx, ui.inp.my);
-        let full = repo.place.top.join(f.path.replace('/', "\\"));
+        let full = guard::under(&repo.place.top, &f.path);
         let m = repo.st.midway;
         acts.add(move |a| {
             a.focus = Focus::Changes;

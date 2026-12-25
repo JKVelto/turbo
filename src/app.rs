@@ -2,8 +2,10 @@
 
 use crate::cmd;
 use crate::deck;
+use crate::draft::Drafts;
 use crate::garage::{self, Garage};
 use crate::geom::{Rect, with_alpha};
+use crate::guard;
 use crate::icon;
 use crate::pop::{self, Acts, Menu, Modal, Pick, PickOut, Picker, Toast, Tone};
 use crate::prefs::{self, Prefs};
@@ -14,6 +16,7 @@ use crate::sys;
 use crate::term::{self, Shell, Term};
 use crate::theme::{self, Theme};
 use crate::ui::{Align, Key, LEFT, Look, MIDDLE, Mods, Style, Ui};
+use crate::update;
 use crate::win::{self, Ev, Hit, Wait};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -126,6 +129,9 @@ pub struct App {
     /// Para reconhecer clique duplo: quando, onde, quantos e qual botão.
     click: (Instant, i32, i32, u8, usize),
     pub shells: Vec<Shell>,
+    pub update: update::State,
+    pub drafts: Drafts,
+    pub born: Instant,
     child_seen: Option<Instant>,
     child_at: Instant,
     child_busy: bool,
@@ -138,6 +144,7 @@ impl App {
     pub fn new(ui: Ui, scale: f32, headless: bool) -> Self {
         let (jobs, rx) = Jobs::new();
         let set = Settings::load();
+        guard::load(&set.trusted);
         let mem = Memory::load();
         let now = Instant::now();
         let panel = match mem.panel.as_str() {
@@ -170,6 +177,9 @@ impl App {
             scale,
             click: (now, 0, 0, 0, 0),
             shells: Vec::new(),
+            update: update::State::default(),
+            drafts: Drafts::default(),
+            born: now,
             child_seen: None,
             child_at: now,
             child_busy: false,
@@ -183,6 +193,16 @@ impl App {
 
     /// Reabre o que estava aberto da última vez, mais o que veio pela linha de comando.
     pub fn start(&mut self, paths: &[String]) {
+        if !self.headless {
+            self.greet_update();
+            self.jobs.run(
+                || {
+                    update::sweep();
+                    sys::sweep_pasted();
+                },
+                |_, ()| {},
+            );
+        }
         let old = std::mem::take(&mut self.mem.projects);
         let cur = self.mem.current;
         for p in old.iter().filter(|p| p.path.is_dir()) {
@@ -205,6 +225,7 @@ impl App {
         for p in paths {
             self.open_path(p);
         }
+        self.bring_drafts();
         if self.spaces.is_empty() {
             self.show_garage();
         }
@@ -421,6 +442,7 @@ impl App {
         let mut wake: Option<Instant> = None;
         let mut soon = |t: Instant| wake = Some(wake.map_or(t, |w: Instant| w.min(t)));
         let work = self.page_now() == Page::Work;
+        let front = self.ui.focused_window;
         let mut rang = false;
         let mut newest: Option<Instant> = None;
         let mut pids = Vec::new();
@@ -430,7 +452,7 @@ impl App {
             for (n, t) in s.terms.iter_mut().enumerate() {
                 let was = deck::Life::of(t, now);
                 let seen = shown && n == on;
-                rang |= t.collect(seen);
+                rang |= t.collect(seen, seen && front);
                 moved |= seen || was != deck::Life::of(t, now) || t.exited().is_some();
                 if t.working(now) {
                     soon(t.last_output + Duration::from_millis(1650));
@@ -821,7 +843,7 @@ impl App {
 
     fn status_bar(&mut self, foot: Rect) {
         let page = self.page_now();
-        let Self { ui, acts, spaces, cur, panel, left_open, .. } = self;
+        let Self { ui, acts, spaces, cur, panel, left_open, update, .. } = self;
         let t = ui.t.clone();
         ui.g.rect(foot, t.bar);
         ui.g.rect(Rect::new(foot.x, foot.y, foot.w, 1), t.border);
@@ -853,6 +875,7 @@ impl App {
         let s = spaces.get(*cur).filter(|_| work);
         let Some(s) = s else {
             Self::memory(ui, &mut b);
+            Self::update_chip(ui, acts, update, &mut b);
             return;
         };
         let on = s.term_open || s.tabs.is_empty();
@@ -861,6 +884,7 @@ impl App {
             acts.add(Self::toggle_term);
         }
         Self::memory(ui, &mut b);
+        Self::update_chip(ui, acts, update, &mut b);
         let sm = ui.small(t.muted);
         let e = s.tabs.get(s.tab).filter(|_| !s.term_max).and_then(Tab::file).filter(|e| e.is_text());
         if let Some(e) = e {
@@ -925,6 +949,29 @@ impl App {
         }
     }
 
+    /// Versão nova: o que está acontecendo, ou o botão para entrar nela.
+    fn update_chip(ui: &mut Ui, acts: &mut Acts, s: &update::State, b: &mut Rect) {
+        let Some((i, label, ready)) = update::chip(s) else { return };
+        let c = if ready { ui.t.accent } else { ui.t.faint };
+        let st = ui.small(c);
+        let w = ui.width(&label, st) + ui.s(34);
+        let r = b.cut_right(w).centered(w - ui.s(6), ui.s(22));
+        if ready && ui.over(r) {
+            ui.g.round(r, ui.s(3), with_alpha(ui.t.accent, 34));
+            ui.cursor = crate::ui::Cursor::Hand;
+        }
+        let mut a = r.inset(ui.s(7), 0);
+        ui.icon(a.cut_left(ui.s(14)), i, 13, c);
+        a.cut_left(ui.s(5));
+        ui.text_in(a, &label, st, Align::Left);
+        if ready {
+            ui.tip(r, "A versão nova já está instalada. Clique para fechar e abrir de novo nela", "");
+            if ui.clicked(r) {
+                acts.add(Self::ask_reopen);
+            }
+        }
+    }
+
     fn memory(ui: &mut Ui, b: &mut Rect) {
         let mb = sys::memory_mb().0;
         // De dois em dois, para o número não ficar dançando.
@@ -966,6 +1013,7 @@ impl App {
                 .check("Tema escuro", mode == Mode::Dark, set(Mode::Dark))
                 .sep()
                 .item("Ajustes", "Ctrl+,", icon::I_SETTINGS, prefs::enter)
+                .item("Procurar versão nova", "", icon::I_REFRESH_CW, |a| a.look_for_update(true))
                 .item("Sobre o Turbo", "", icon::I_INFO, Self::about)
                 .sep()
                 .item("Fechar o Turbo", "Alt+F4", icon::I_POWER, Self::ask_close),
@@ -986,7 +1034,7 @@ impl App {
                 }
                 a.remember();
             })
-            .item("Mostrar no Explorador", "", icon::I_FOLDER_SEARCH, move |_| sys::open_external(&p))
+            .item("Mostrar no Explorador", "", icon::I_FOLDER_SEARCH, move |_| sys::open_folder(&p))
             .item("Copiar caminho", "", icon::I_COPY, move |_| sys::clipboard_set(&p2));
         if let Some(w) = web {
             m = m.item("Abrir no GitHub", "", icon::I_GLOBE, move |_| sys::open_external(w));
@@ -997,7 +1045,7 @@ impl App {
     pub fn about(&mut self) {
         let text = format!(
             "Versão {}. Projetos, Git, terminal e editor num programa só, feito em Rust e sem navegador por dentro.\n\nCódigo aberto, licença MIT. Usa o motor de terminal do Alacritty, as letras IBM Plex Sans e Lilex, os ícones Lucide e Catppuccin e as cores One, do Atom.",
-            env!("CARGO_PKG_VERSION")
+            update::NOW
         );
         self.modal = Some(
             Modal::new("Turbo", text)
@@ -1221,6 +1269,40 @@ impl App {
         }
     }
 
+    /// Várias linhas num terminal que roda cada uma assim que ela entra: mostra antes o que vai ser colado.
+    pub fn ask_paste(&mut self, id: u64, s: String) {
+        let text = s.trim_end_matches('\r').replace('\r', "\n");
+        let n = text.lines().count();
+        self.modal = Some(
+            Modal::new(format!("Colar {n} linhas no terminal?"), "Aqui cada linha roda assim que entra. Se veio de um site, leia antes.")
+                .detail(text)
+                .cancel("Cancelar")
+                .button("Colar", Look::Primary, move |a, _| {
+                    if let Some(t) = a.spaces.iter().flat_map(|s| &s.terms).find(|t| t.id == id) {
+                        t.paste_lines(s);
+                    }
+                }),
+        );
+    }
+
+    /// Abre o arquivo pelo Windows. Programa e script rodariam na hora, então pergunta antes.
+    pub fn open_outside(&mut self, p: PathBuf) {
+        if !sys::runs(&p) {
+            sys::open_external(&p);
+            return;
+        }
+        let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.modal = Some(
+            Modal::new(
+                format!("Rodar {name}?"),
+                "Este tipo de arquivo não abre para leitura: o Windows roda o que está nele. Só siga se você sabe de onde ele veio.",
+            )
+            .warn()
+            .cancel("Cancelar")
+            .button("Rodar", Look::Danger, move |_, _| sys::open_external(&p)),
+        );
+    }
+
     /// Clicaram num endereço ou num arquivo dentro do terminal.
     pub fn open_link(&mut self, l: &term::Link) {
         if l.web {
@@ -1239,15 +1321,23 @@ impl App {
         let p = p.replace('/', "\\");
         let p = p.strip_prefix(".\\").unwrap_or(&p);
         let Some(s) = self.now() else { return };
+        let near = !guard::far(&s.path.to_string_lossy());
         let mut bases = Vec::new();
         bases.extend(s.terms.get(s.term).map(|t| t.cwd.clone()));
         bases.push(s.path.clone());
         bases.extend(s.repo.as_ref().map(|r| r.place.top.clone()));
         // Nas diferenças do git os caminhos vêm com "a/" ou "b/" na frente.
         let bare = p.strip_prefix("a\\").or_else(|| p.strip_prefix("b\\"));
-        let found = bases.iter().flat_map(|b| [Some(b.join(p)), bare.map(|q| b.join(q))]).flatten().find(|f| f.exists());
+        let mut all: Vec<PathBuf> = bases.iter().flat_map(|b| [Some(b.join(p)), bare.map(|q| b.join(q))]).flatten().collect();
+        // Nem confere se existe: só isso já apresentaria a pessoa ao outro computador.
+        if near && all.iter().any(|f| guard::far(&f.to_string_lossy())) {
+            all.clear();
+            self.info("Esse caminho é de outro computador da rede. Copie e abra pelo Explorador se for isso mesmo");
+            return;
+        }
+        let found = all.into_iter().find(|f| f.exists());
         match found {
-            Some(f) if f.is_dir() => sys::open_external(&f),
+            Some(f) if f.is_dir() => sys::open_folder(&f),
             Some(f) => {
                 self.open_file(&f, line.map(|l| (l.saturating_sub(1), col.unwrap_or(1).saturating_sub(1))), true);
                 self.focus = Focus::Tab;
@@ -1315,33 +1405,44 @@ impl App {
         let Some(s) = self.now() else { return };
         let (p, id) = (s.tree.full(&rel), s.id);
         let name = rel.rsplit('/').next().unwrap_or(&rel).to_owned();
-        self.modal =
-            Some(Modal::new(format!("Mandar {name} para a Lixeira?"), "Dá para trazer de volta pela Lixeira do Windows.").warn().cancel("Cancelar").button(
-                "Mandar para a Lixeira",
-                Look::Danger,
-                move |a, _| {
-                    let q = p.clone();
-                    a.jobs.run(
-                        move || sys::recycle(&[q]).map_err(|e| e.message()),
-                        move |a, r| match r {
-                            Ok(()) => {
-                                if let Some(s) = a.by_id(id) {
-                                    s.tabs.retain(|t| t.dirty() || !t.file().is_some_and(|e| e.path.starts_with(&p)));
-                                    s.tab = s.tab.min(s.tabs.len().saturating_sub(1));
-                                    s.tree.changed(&[]);
-                                }
-                            }
-                            Err(e) => a.bad(format!("Não consegui mandar para a Lixeira: {e}")),
-                        },
-                    );
+        // Pen drive e pasta da rede não têm Lixeira.
+        let (title, why, yes) = if sys::has_bin(&p) {
+            (format!("Mandar {name} para a Lixeira?"), "Dá para trazer de volta pela Lixeira do Windows.", "Mandar para a Lixeira")
+        } else {
+            (format!("Apagar {name} de vez?"), "Este disco não tem Lixeira: depois de apagado, não dá para trazer de volta.", "Apagar de vez")
+        };
+        self.modal = Some(Modal::new(title, why).warn().cancel("Cancelar").button(yes, Look::Danger, move |a, _| {
+            let q = p.clone();
+            a.jobs.run(
+                move || sys::recycle(&[q]).map_err(|e| e.message()),
+                move |a, r| match r {
+                    Ok(()) => {
+                        if let Some(s) = a.by_id(id) {
+                            s.tabs.retain(|t| t.dirty() || !t.file().is_some_and(|e| e.path.starts_with(&p)));
+                            s.tab = s.tab.min(s.tabs.len().saturating_sub(1));
+                            s.tree.changed(&[]);
+                        }
+                    }
+                    Err(e) => a.bad(format!("Não consegui mandar para a Lixeira: {e}")),
                 },
-            ));
+            );
+        }));
     }
 
     // ---- fechar e lembrar ----
 
     pub fn ask_close(&mut self) {
-        let dirty: Vec<String> = self.spaces.iter().flat_map(|s| &s.tabs).filter(|t| t.dirty()).map(Tab::title).collect();
+        self.leave(false);
+    }
+    /// Fecha e abre de novo, já na versão nova.
+    pub fn ask_reopen(&mut self) {
+        self.leave(true);
+    }
+
+    fn leave(&mut self, back: bool) {
+        // Reabrindo, o que falta salvar volta junto.
+        let whose = |s: &Space, t: &Tab| if self.spaces.len() > 1 { format!("{} ({})", t.title(), s.name) } else { t.title() };
+        let dirty: Vec<String> = self.spaces.iter().flat_map(|s| s.tabs.iter().filter(|t| !back && t.dirty()).map(|t| whose(s, t))).collect();
         let pids: Vec<u32> = self.spaces.iter().flat_map(|s| &s.terms).filter(|t| t.exited().is_none()).map(|t| t.pid).collect();
         let run = if pids.is_empty() { HashMap::new() } else { term::running(&pids) };
         let mut busy: Vec<String> = Vec::new();
@@ -1351,25 +1452,54 @@ impl App {
                 busy.push(format!("{} ({})", names.join(", "), s.name));
             }
         }
-        if dirty.is_empty() && busy.is_empty() {
-            self.quit();
+        let git: Vec<&str> = self.spaces.iter().filter(|s| s.at_work()).map(|s| s.name.as_str()).collect();
+        if dirty.is_empty() && busy.is_empty() && git.is_empty() {
+            self.quit(back);
             return;
         }
         let mut why = Vec::new();
         if !dirty.is_empty() {
-            why.push(format!("Arquivos sem salvar: {}.", dirty.join(", ")));
+            why.push(format!("Arquivos sem salvar: {}.", crate::space::names(&dirty)));
         }
         if !busy.is_empty() {
             why.push(format!("Rodando nos terminais: {}. Vai ser encerrado.", busy.join("; ")));
         }
-        self.modal =
-            Some(Modal::new("Fechar o Turbo?", why.join("\n")).warn().cancel("Continuar aqui").button("Fechar assim mesmo", Look::Danger, |a, _| a.quit()));
+        if !git.is_empty() {
+            why.push(format!("O git ainda está trabalhando em {}. Se fechar agora, pode parar pela metade.", git.join(", ")));
+        }
+        let (title, go) = if back { ("Reabrir o Turbo agora?", "Reabrir assim mesmo") } else { ("Fechar o Turbo?", "Fechar assim mesmo") };
+        let m = Modal::new(title, why.join("\n")).warn();
+        self.modal = Some(if dirty.is_empty() {
+            m.cancel("Continuar aqui").button(go, Look::Danger, move |a, _| a.quit(back))
+        } else {
+            m.cancel("Cancelar").button("Fechar sem salvar", Look::Soft, |a, _| a.quit(false)).button("Salvar e fechar", Look::Primary, |a, _| {
+                if a.save_all(None) {
+                    a.quit(false);
+                }
+            })
+        });
     }
 
-    fn quit(&mut self) {
+    fn quit(&mut self, back: bool) {
         self.save_state();
+        self.wind_down();
+        if !back {
+            self.drop_drafts();
+        } else if let Ok(exe) = std::env::current_exe() {
+            self.keep_drafts();
+            let _ = std::process::Command::new(exe).args(["--depois-de", &std::process::id().to_string()]).spawn();
+        }
         self.spaces.clear();
         win::destroy();
+    }
+
+    /// Antes de sair: termina o que já foi pedido ao git e não deixa a troca de versão pela metade.
+    pub fn wind_down(&mut self) {
+        update::freeze();
+        let end = Instant::now() + Duration::from_secs(3);
+        for r in self.spaces.iter().filter_map(|s| s.repo.as_ref()) {
+            r.settle(end.saturating_duration_since(Instant::now()));
+        }
     }
 
     /// Marca para gravar daqui a pouco, sem gravar a cada clique.

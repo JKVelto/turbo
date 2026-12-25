@@ -511,7 +511,7 @@ impl Tree {
             let p = rel.clone();
             m = m.item("Abrir", "Enter", icon::I_FILE, move |a| a.open_from_tree(&p, true));
             let p = full.clone();
-            m = m.item("Abrir com o programa padrão", "", icon::I_EXTERNAL_LINK, move |_| crate::sys::open_external(&p)).sep();
+            m = m.item("Abrir com o programa padrão", "", icon::I_EXTERNAL_LINK, move |a| a.open_outside(p)).sep();
         }
         m = m.item("Novo arquivo", "", icon::I_FILE_PLUS, begin(Naming::File)).item("Nova pasta", "", icon::I_FOLDER_PLUS, begin(Naming::Folder)).sep();
         let at = if dir { full.clone() } else { full.parent().map(Path::to_owned).unwrap_or_default() };

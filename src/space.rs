@@ -5,6 +5,7 @@ use crate::diffview::{self, DiffView, What};
 use crate::editor::Editor;
 use crate::geom::Rect;
 use crate::git::{self, Branch, Commit, Fail, Fix, Kind, Midway, Place, Progress, Res, Staged, Status};
+use crate::guard;
 use crate::icon;
 use crate::pop::{Item, Modal, Pick, Picker, Toast, Tone};
 use crate::search::Search;
@@ -31,6 +32,7 @@ pub fn mend_label(f: Fix) -> Option<&'static str> {
         Fix::Clash => "Resolver agora",
         Fix::GetGit => "Baixar o Git",
         Fix::Trust => "Confiar nesta pasta",
+        Fix::Rely => "Ver e decidir",
     })
 }
 
@@ -71,17 +73,28 @@ pub struct Op {
     pub quiet: bool,
 }
 
-/// Fila de um projeto: as alterações no git acontecem uma de cada vez, na ordem dos cliques.
-struct Worker(Sender<Box<dyn FnOnce() + Send>>);
+/// Uma fila: o que entra nela acontece uma coisa de cada vez, na ordem.
+pub struct Worker(Sender<Box<dyn FnOnce() + Send>>);
 impl Worker {
-    fn new() -> Self {
+    pub fn new(name: &str) -> Self {
         let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
-        let _ = std::thread::Builder::new().name("git: fila".into()).stack_size(512 << 10).spawn(move || {
+        let _ = std::thread::Builder::new().name(name.into()).stack_size(512 << 10).spawn(move || {
             while let Ok(f) = rx.recv() {
                 f();
             }
         });
         Self(tx)
+    }
+    pub fn add(&self, f: impl FnOnce() + Send + 'static) {
+        let _ = self.0.send(Box::new(f));
+    }
+    /// Espera a fila acabar, mas não para sempre.
+    pub fn finish(&self, most: Duration) {
+        let (tx, rx) = channel();
+        self.add(move || {
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(most);
     }
 }
 
@@ -178,11 +191,16 @@ impl Repo {
             again: false,
             took: Duration::ZERO,
             due: None,
-            worker: Worker::new(),
+            worker: Worker::new("git: fila"),
             pending: 0,
             since: Instant::now(),
             committing: false,
         }
+    }
+
+    /// Espera terminar o que já foi pedido ao git: um commit cortado no meio deixaria o projeto travado.
+    pub fn settle(&self, most: Duration) {
+        self.worker.finish(most);
     }
 
     pub fn branch(&self) -> String {
@@ -239,6 +257,8 @@ pub struct Space {
     pub term_max: bool,
     /// O terminal só nasce quando o projeto aparece na tela.
     pub term_born: bool,
+    /// Não nasceu: o projeto traz programas próprios e a pessoa ainda não disse se confia.
+    pub term_held: bool,
     /// Onde o terminal foi desenhado, para nascer já do tamanho certo.
     pub term_rect: Rect,
     pub focus: Focus,
@@ -268,6 +288,7 @@ impl Space {
             term_open: true,
             term_max: false,
             term_born: false,
+            term_held: false,
             term_rect: Rect::default(),
             focus: Focus::Term,
             search: Search::default(),
@@ -294,6 +315,10 @@ impl Space {
     pub fn changes(&self) -> usize {
         self.repo.as_ref().map_or(0, |r| r.st.files.len())
     }
+    /// O git está no meio de algo que a pessoa pediu, e não é coisa de um instante.
+    pub fn at_work(&self) -> bool {
+        self.repo.as_ref().is_some_and(|r| r.op.as_ref().is_some_and(|o| !o.quiet) || r.pending > 0 && r.since.elapsed() > Duration::from_millis(300))
+    }
 }
 
 /// Nomes que costumam guardar senha.
@@ -314,6 +339,12 @@ pub fn smells_secret(path: &str) -> bool {
         || n.contains("credential") && n.ends_with(".json")
         || n.contains("service-account") && n.ends_with(".json")
         || matches!(n.as_str(), "secrets.json" | "senhas.txt" | "senha.txt" | ".npmrc" | ".netrc")
+}
+
+/// Nomes em uma frase só, sem encher a tela quando são muitos.
+pub fn names(v: &[String]) -> String {
+    const MOST: usize = 8;
+    if v.len() <= MOST { v.join(", ") } else { format!("{} e mais {}", v[..MOST].join(", "), v.len() - MOST) }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -367,6 +398,9 @@ impl App {
         self.show_project(self.spaces.len() - 1);
         self.probe(id);
         self.remember();
+        if self.drafts.waiting {
+            self.bring_drafts();
+        }
     }
 
     /// Descobre o git da pasta e começa a vigiar.
@@ -380,8 +414,7 @@ impl App {
                     Ok(p) => (p, None),
                     Err(e) => (None, Some(e)),
                 };
-                let web = p.as_ref().and_then(git::web_url);
-                let remote = p.as_ref().is_some_and(git::has_remote);
+                let (remote, web) = p.as_ref().map(git::address).unwrap_or_default();
                 (path, p, web, remote, bad)
             },
             move |a, (path, place, web, remote, bad)| {
@@ -448,14 +481,21 @@ impl App {
         }
         let mut why = String::new();
         if !dirty.is_empty() {
-            why += &format!("Arquivos sem salvar: {}. ", dirty.join(", "));
+            why += &format!("Arquivos sem salvar: {}. ", names(&dirty));
         }
         if !busy.is_empty() {
             why += &format!("Rodando no terminal: {}. Vai ser encerrado.", busy.join(", "));
         }
-        self.modal = Some(
-            Modal::new(format!("Fechar {}?", s.name), why).warn().cancel("Cancelar").button("Fechar assim mesmo", Look::Danger, move |a, _| a.drop_project(id)),
-        );
+        let m = Modal::new(format!("Fechar {}?", s.name), why).warn().cancel("Cancelar");
+        self.modal = Some(if dirty.is_empty() {
+            m.button("Fechar assim mesmo", Look::Danger, move |a, _| a.drop_project(id))
+        } else {
+            m.button("Fechar sem salvar", Look::Soft, move |a, _| a.drop_project(id)).button("Salvar e fechar", Look::Primary, move |a, _| {
+                if a.save_all(Some(id)) {
+                    a.drop_project(id);
+                }
+            })
+        });
     }
 
     fn drop_project(&mut self, id: u32) {
@@ -731,9 +771,12 @@ impl App {
 
     /// Caminho a partir da raiz do repositório.
     pub fn open_rel(&mut self, rel: &str, line: Option<usize>) {
+        if guard::strays(rel.as_bytes()) {
+            self.info("Esse nome leva para fora do projeto, então não abri");
+            return;
+        }
         let Some(s) = self.now() else { return };
-        let top = s.repo.as_ref().map_or(&s.path, |r| &r.place.top);
-        let p = top.join(rel.replace('/', "\\"));
+        let p = guard::under(s.repo.as_ref().map_or(&s.path, |r| &r.place.top), rel);
         self.open_file(&p, line.map(|l| (l, 0)), true);
         self.focus = Focus::Tab;
     }
@@ -759,9 +802,7 @@ impl App {
                     .cancel("Cancelar")
                     .button("Não salvar", Look::Soft, move |a, _| a.drop_tab(id))
                     .button("Salvar", Look::Primary, move |a, _| {
-                        if a.save_tab(id) {
-                            a.drop_tab(id);
-                        }
+                        a.save_asking(id, true);
                     }),
             );
             return;
@@ -840,10 +881,38 @@ impl App {
     }
 
     pub fn save(&mut self) {
-        let Some(s) = self.now_mut() else { return };
-        let Some(t) = s.tabs.get(s.tab) else { return };
-        let id = t.id;
-        if t.file().is_some_and(|e| e.conflict) {
+        if let Some(id) = self.now().and_then(|s| s.tabs.get(s.tab)).map(|t| t.id) {
+            self.save_asking(id, false);
+        }
+    }
+
+    /// Salva o que falta, em um projeto ou em todos. No primeiro que não der, para e mostra qual é.
+    pub fn save_all(&mut self, only: Option<u32>) -> bool {
+        let (cur, page) = (self.cur, self.page);
+        let mine = self.spaces.iter().enumerate().filter(|(_, s)| only.is_none_or(|id| s.id == id));
+        let todo: Vec<(usize, u64)> = mine.flat_map(|(i, s)| s.tabs.iter().filter(|t| t.dirty()).map(move |t| (i, t.id))).collect();
+        for (i, id) in todo {
+            self.cur = i;
+            let done = self.save_asking(id, false);
+            self.cur = cur;
+            if !done {
+                self.show_project(i);
+                if let Some(n) = self.spaces[i].tabs.iter().position(|t| t.id == id) {
+                    self.show_tab(n);
+                }
+                return false;
+            }
+        }
+        self.page = page;
+        true
+    }
+
+    /// Salva e, se pedirem, fecha a aba. Antes olha o disco: outro programa pode ter acabado de gravar no mesmo arquivo.
+    /// Devolve se salvou; quando não, a pergunta ou o motivo já está na tela.
+    fn save_asking(&mut self, id: u64, close: bool) -> bool {
+        let Some(Body::File(e)) = self.now_mut().and_then(|s| s.tabs.iter_mut().find(|t| t.id == id)).map(|t| &mut t.body) else { return false };
+        e.check_disk();
+        if e.conflict {
             self.modal = Some(
                 Modal::new("O arquivo mudou fora do Turbo", "Outro programa gravou neste arquivo depois que você começou a editar.")
                     .warn()
@@ -852,14 +921,23 @@ impl App {
                         if let Some(Body::File(e)) = a.now_mut().and_then(|s| s.tabs.iter_mut().find(|t| t.id == id)).map(|t| &mut t.body) {
                             e.reload();
                         }
+                        if close {
+                            a.drop_tab(id);
+                        }
                     })
                     .button("Gravar o meu por cima", Look::Danger, move |a, _| {
-                        a.save_tab(id);
+                        if a.save_tab(id) && close {
+                            a.drop_tab(id);
+                        }
                     }),
             );
-            return;
+            return false;
         }
-        self.save_tab(id);
+        let done = self.save_tab(id);
+        if done && close {
+            self.drop_tab(id);
+        }
+        done
     }
 
     // ---- fila do git ----
@@ -894,13 +972,19 @@ impl App {
         bad: impl FnOnce(&mut App, Fail) + Send + 'static,
     ) {
         let jobs = self.jobs.clone();
+        let Some(top) = self.repo_of(id).map(|r| r.place.top.clone()) else { return };
+        let ask = guard::pending(&top);
+        if !ask.is_empty() {
+            self.ask_rely(id, ask, move |a| a.git_try(id, work, done, bad));
+            return;
+        }
         let Some(r) = self.repo_of(id) else { return };
         if r.pending == 0 {
             r.since = Instant::now();
         }
         r.pending += 1;
         let p = r.place.clone();
-        let _ = r.worker.0.send(Box::new(move || {
+        r.worker.add(move || {
             // Um defeito aqui não pode calar a fila do projeto.
             let out =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&p))).unwrap_or_else(|_| Err(Fail::new("Algo deu errado por dentro do Turbo")));
@@ -914,7 +998,37 @@ impl App {
                 }
                 a.refresh(id);
             }));
-        }));
+        });
+    }
+
+    /// O projeto traz programas próprios e a pessoa ainda não disse se confia. `go` é o que ela tinha pedido.
+    fn ask_rely(&mut self, id: u32, v: Vec<guard::Extra>, go: impl FnOnce(&mut App) + 'static) {
+        let Some(home) = self.folder_of(id).and_then(|p| guard::home(&p)) else { return };
+        let list = v.iter().map(guard::Extra::say).collect::<Vec<_>>().join("\n");
+        self.modal = Some(
+            Modal::new(
+                "Confiar neste projeto?",
+                "Os ajustes de git dele fazem o que está abaixo no seu computador. Se o projeto é seu ou da sua equipe, pode confiar. Se a pasta veio de fora, confira antes com quem mandou.",
+            )
+            .warn()
+            .detail(list)
+            .cancel("Cancelar")
+            .button("Confiar e continuar", Look::Primary, move |a, _| {
+                home.trust(&v);
+                a.set.trusted = guard::dump();
+                a.set.save();
+                if let Some(s) = a.by_id(id) {
+                    s.term_born &= !std::mem::take(&mut s.term_held);
+                }
+                go(a);
+                // Se nem para ler tinha dado, abre agora.
+                if a.repo_of(id).is_some() { a.refresh(id) } else { a.probe(id) }
+            }),
+        );
+    }
+
+    fn folder_of(&mut self, id: u32) -> Option<PathBuf> {
+        self.by_id(id).map(|s| s.repo.as_ref().map_or(&s.path, |r| &r.place.top).clone())
     }
 
     /// Aviso de um projeto que não está à vista leva o nome dele na frente.
@@ -957,6 +1071,14 @@ impl App {
             Fix::Publish => self.push_in(id, false),
             Fix::Clash => self.open_clash(id),
             Fix::GetGit => sys::open_external("https://git-scm.com/download/win"),
+            Fix::Rely => {
+                let ask = self.folder_of(id).map(|p| guard::pending(&p)).unwrap_or_default();
+                if ask.is_empty() {
+                    self.probe(id);
+                } else {
+                    self.ask_rely(id, ask, |a| a.good("Combinado: este projeto agora funciona por inteiro"));
+                }
+            }
             Fix::Trust => {
                 let Some(p) = self.by_id(id).map(|s| s.path.clone()) else { return };
                 self.jobs.run(
@@ -1007,11 +1129,7 @@ impl App {
     }
 
     pub fn login(&mut self) {
-        let cmd = if crate::term::in_path("gh.exe").is_some() {
-            "gh auth login --hostname github.com --git-protocol https --web"
-        } else {
-            "git credential-manager github login"
-        };
+        let cmd = if sys::gh().is_some() { "gh auth login --hostname github.com --git-protocol https --web" } else { "git credential-manager github login" };
         self.run_in_terminal(cmd);
     }
 
@@ -1125,6 +1243,12 @@ impl App {
         if r.committing {
             return;
         }
+        let ask = guard::pending(&r.place.top);
+        if !ask.is_empty() {
+            self.ask_rely(id, ask, move |a| a.commit(push));
+            return;
+        }
+        let Some(r) = self.repo_mut() else { return };
         let msg = r.msg.text().trim().to_owned();
         let amend = r.amend;
         if r.st.conflicts() > 0 {
@@ -1306,6 +1430,15 @@ impl App {
         if r.op.as_ref().is_some_and(|o| !o.quiet) {
             return;
         }
+        let ask = guard::pending(&r.place.top);
+        if !ask.is_empty() {
+            // A conferida automática não pergunta nada: só não acontece.
+            if !quiet {
+                self.ask_rely(id, ask, move |a| a.net(id, name, quiet, work, done));
+            }
+            return;
+        }
+        let Some(r) = self.repo_of(id) else { return };
         let pr = Arc::new(Progress::default());
         r.op = Some(Op { name, pr: pr.clone(), since: Instant::now(), quiet });
         let p = r.place.clone();
@@ -1891,13 +2024,15 @@ impl App {
     pub fn ask_stash(&mut self) {
         let id = self.cur_id();
         let Some(r) = self.repo() else { return };
-        if r.st.files.is_empty() {
+        // Já vem com um nome que ajuda a achar. Quem quiser outro só digita por cima.
+        let Some(first) = r.st.files.first().map(|f| f.path.rsplit('/').next().unwrap_or(&f.path)) else {
             self.info("Não há mudanças para guardar");
             return;
-        }
+        };
+        let name = if r.st.files.len() == 1 { first.to_owned() } else { format!("{first} e mais {}", r.st.files.len() - 1) };
         self.modal = Some(
             Modal::new("Guardar as mudanças para depois?", "A pasta volta ao último commit e o que você mudou fica em Guardados, para devolver quando quiser.")
-                .field("", "Um nome para achar depois")
+                .field(&name, "Um nome para achar depois")
                 .cancel("Cancelar")
                 .button("Guardar", Look::Primary, move |a, name| {
                     let n = name.to_owned();
@@ -2001,6 +2136,9 @@ impl App {
             if let Some(id) = go {
                 self.fetch(id, true);
             }
+        }
+        for t in [self.update_tick(now), self.draft_tick(now)].into_iter().flatten() {
+            next = Some(next.map_or(t, |n| n.min(t)));
         }
         if let Some(n) = next {
             self.ui.wake_at(n);

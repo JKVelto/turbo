@@ -1,11 +1,12 @@
 //! Git. Usa o `git` instalado no computador, então login, chaves e ajustes são os de sempre.
 //! Nada aqui mexe na tela: são funções que rodam em segundo plano e devolvem dados.
 
+use crate::guard::{self, Home};
 use crate::sys;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +40,8 @@ pub enum Fix {
     Publish,
     /// Abrir o que ficou em conflito.
     Clash,
+    /// Dizer se confia nos programas que o projeto quer rodar.
+    Rely,
 }
 
 impl Fail {
@@ -53,38 +56,136 @@ impl Fail {
 
 pub type Res<T> = Result<T, Fail>;
 
-fn base(root: &Path) -> std::process::Command {
-    let mut c = sys::command("git");
+/// Ajustes que valem para toda chamada. Os que o repositório poderia usar para rodar um programa ao ser só lido vão
+/// desligados sempre; o resto passa pelo `guard`.
+const ALWAYS: [&str; 16] = [
+    "core.quotepath=false",
+    "color.ui=false",
+    "core.longpaths=true",
+    "i18n.logOutputEncoding=UTF-8",
+    // As diferenças são lidas aqui: o formato não pode mudar com o gosto de cada computador.
+    "diff.noprefix=false",
+    "diff.mnemonicPrefix=false",
+    "diff.srcPrefix=a/",
+    "diff.dstPrefix=b/",
+    "core.fsmonitor=false",
+    "log.showSignature=false",
+    // Uma pasta com cara de repositório pode vir escondida dentro de um projeto clonado. Só vale a que tem ".git".
+    "safe.bareRepository=explicit",
+    // Repositório dentro de repositório tem ajustes próprios. O Turbo cuida só do que está aberto.
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "push.recurseSubmodules=no",
+    "diff.submodule=short",
+    // Com várias linhas de trabalho o git lê a lista de arquivos por um atalho escrito nela mesma, que poderia mostrar
+    // a ele itens que o `guard` não vê.
+    "index.threads=1",
+];
+
+fn base(root: &Path) -> Res<(Command, Option<Home>)> {
+    let mut c = sys::git().ok_or_else(missing)?;
     c.current_dir(root)
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=false", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
+        .args(ALWAYS.iter().flat_map(|s| ["-c", s]))
         .env("LC_ALL", "C.UTF-8")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Se o Turbo foi aberto de dentro de um gancho do git, estas variáveis apontariam para outro repositório.
-    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+    for v in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
         c.env_remove(v);
     }
-    c
+    let home = guard::home(root);
+    // O git usa o mesmo repositório que foi conferido aqui, e não um que esteja mais acima.
+    if let Some(up) = home.as_ref().and_then(|h| h.top.parent()) {
+        c.env("GIT_CEILING_DIRECTORIES", up);
+    }
+    Ok((c, home))
 }
 
-fn no_git(e: &std::io::Error) -> Fail {
-    if e.kind() == std::io::ErrorKind::NotFound {
-        let mut f = Fail::new("O Git não está instalado neste computador").detail("É ele que conversa com o GitHub. Instale e abra o Turbo de novo.");
-        f.fix = Fix::GetGit;
-        f
-    } else {
-        Fail::new("Não consegui rodar o git").detail(e.to_string())
+fn missing() -> Fail {
+    let mut f = Fail::new("O Git não está instalado neste computador").detail("É ele que conversa com o GitHub. Instale e tente de novo.");
+    f.fix = Fix::GetGit;
+    f
+}
+
+fn no_run(e: &std::io::Error) -> Fail {
+    Fail::new("Não consegui rodar o git").detail(e.to_string())
+}
+
+/// Leitura: nunca trava o repositório para outros programas que estejam usando, e nunca roda nada que venha dele.
+fn reader(root: &Path) -> Res<Command> {
+    let (mut c, home) = base(root)?;
+    c.env("GIT_OPTIONAL_LOCKS", "0");
+    let ask = home.as_ref().map(|h| h.pending(false)).unwrap_or_default();
+    if ask.iter().any(|e| e.blind) {
+        return Err(rely("Este projeto precisa do seu ok antes de abrir", "Os ajustes de git dele apontam para fora desta pasta."));
+    }
+    guard::muffle(&ask, &mut c);
+    share(&mut c, home.as_ref());
+    Ok(c)
+}
+
+/// Diz ao git qual é a pasta comum deste repositório, que ele usa também para os soltos que achar no caminho. Só onde
+/// nenhum programa do projeto roda junto: ele levaria isso para outras pastas.
+fn share(c: &mut Command, home: Option<&Home>) {
+    if let Some(d) = home.and_then(Home::shared) {
+        c.env("GIT_COMMON_DIR", d.to_string_lossy().replace('\\', "/"));
     }
 }
 
-/// Leitura: nunca trava o repositório para outros programas que estejam usando.
+fn rely(title: &str, detail: &str) -> Fail {
+    Fail { fix: Fix::Rely, ..Fail::new(title).detail(detail) }
+}
+
 fn read(root: &Path, args: &[&str]) -> Res<Vec<u8>> {
-    let o = base(root).env("GIT_OPTIONAL_LOCKS", "0").args(args).output().map_err(|e| no_git(&e))?;
-    done(o)
+    done(reader(root)?.args(args).output().map_err(|e| no_run(&e))?)
+}
+
+/// Diferenças entre commits. Os nomes que estão lá dentro podem ser qualquer coisa, e para cada pasta citada o git abriria
+/// o ".gitattributes" dela no disco. Uma chamada "\\servidor\x" levaria a outro computador. Assim ele lê esses
+/// arquivos do próprio commit.
+fn read_commit(root: &Path, id: &str, args: &[&str]) -> Res<Vec<u8>> {
+    done(reader(root)?.env("GIT_ATTR_SOURCE", id).args(args).output().map_err(|e| no_run(&e))?)
+}
+
+/// Alteração ou conversa com a internet: só depois do ok, se o projeto traz programas próprios.
+fn writer(root: &Path) -> Res<(Command, Option<Home>)> {
+    let (c, home) = base(root)?;
+    if home.as_ref().is_some_and(|h| !h.pending(true).is_empty()) {
+        return Err(rely("Este projeto quer rodar programas próprios", "Abra o projeto para ver quais são e dizer se confia."));
+    }
+    Ok((c, home))
+}
+
+/// Os ajustes escritos no próprio repositório, contados pelo git, com os arquivos que eles puxam.
+pub fn own_settings(top: &Path) -> Option<Vec<(String, String)>> {
+    let o = base(top).ok()?.0.args(["config", "--list", "--show-scope", "-z"]).output().ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut it = text.split('\0');
+    let mut out = Vec::new();
+    while let Some((scope, kv)) = it.next().zip(it.next()) {
+        if scope == "local" || scope == "worktree" {
+            let (k, v) = kv.split_once('\n').unwrap_or((kv, "true"));
+            out.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    Some(out)
 }
 
 fn read_text(root: &Path, args: &[&str]) -> Res<String> {
@@ -93,17 +194,27 @@ fn read_text(root: &Path, args: &[&str]) -> Res<String> {
 
 /// Alteração curta (não fala com a internet).
 fn write(root: &Path, args: &[&str], input: Option<&[u8]>) -> Res<String> {
-    let mut c = base(root);
+    run(writer(root)?.0, args, input)
+}
+
+fn run(mut c: Command, args: &[&str], input: Option<&[u8]>) -> Res<String> {
     c.args(args);
     if input.is_some() {
         c.stdin(Stdio::piped());
     }
-    let mut p = c.spawn().map_err(|e| no_git(&e))?;
+    let mut p = c.spawn().map_err(|e| no_run(&e))?;
     if let (Some(data), Some(mut i)) = (input, p.stdin.take()) {
         let _ = i.write_all(data);
     }
-    let o = p.wait_with_output().map_err(|e| no_git(&e))?;
+    let o = p.wait_with_output().map_err(|e| no_run(&e))?;
     done(o).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Ajuste do computador inteiro, que não é de projeto nenhum.
+fn write_global(args: &[&str]) -> Res<()> {
+    let mut a = vec!["config", "--global"];
+    a.extend(args);
+    done(base(&std::env::temp_dir())?.0.args(a).output().map_err(|e| no_run(&e))?).map(|_| ())
 }
 
 fn done(o: Output) -> Res<Vec<u8>> {
@@ -202,7 +313,7 @@ pub fn explain(msg: &str) -> Fail {
         ("Não há nada para guardar", Fix::None)
     } else if has("detected dubious ownership") {
         ("Esta pasta foi criada por outro usuário do Windows, e o git não mexe nela sem o seu ok", Fix::Trust)
-    } else if has("must be run in a work tree") {
+    } else if has("must be run in a work tree") || has("cannot use bare repository") {
         ("Esta pasta guarda só o histórico do git, sem os arquivos do projeto", Fix::None)
     } else if has("unrelated histories") {
         ("Os dois lados não têm nenhum commit em comum, então o git não junta sozinho", Fix::None)
@@ -254,7 +365,8 @@ pub fn locate(folder: &Path) -> Res<Option<Place>> {
     // O git devolve o endereço verdadeiro. Se a pessoa entrou por um atalho de pasta, vale o caminho dela:
     // com dois endereços para o mesmo arquivo, as marcas do git não achariam o que está aberto.
     let ups = l.next().map_or(0, |up| up.components().count());
-    let top = folder.ancestors().nth(ups).map_or(top, Path::to_owned);
+    let mine = folder.ancestors().nth(ups).filter(|m| ups == 0 || sys::real(m).is_some_and(|m| sys::real(&top).is_some_and(|t| crate::space::same(&m, &t))));
+    let top = mine.map_or(top, Path::to_owned);
     Ok(Some(Place { top, dir, common }))
 }
 
@@ -262,7 +374,7 @@ pub fn locate(folder: &Path) -> Res<Option<Place>> {
 pub fn trust(folder: &Path) -> Res<()> {
     let Err(e) = read_text(folder, &["rev-parse", "--show-toplevel"]) else { return Ok(()) };
     let Some(p) = e.raw.split("--add safe.directory ").nth(1).and_then(|s| s.lines().next()) else { return Err(e) };
-    write(&std::env::temp_dir(), &["config", "--global", "--add", "safe.directory", p.trim().trim_matches('\'')], None).map(|_| ())
+    write_global(&["--add", "safe.directory", p.trim().trim_matches('\'')])
 }
 
 // ---- situação ----
@@ -330,11 +442,27 @@ impl Status {
     pub fn conflicts(&self) -> usize {
         self.files.iter().filter(|f| f.kind == Kind::Conflict).count()
     }
+    /// Algum nome leva para fora do projeto? Só quem quer enganar cria um assim.
+    fn strays(&self) -> bool {
+        self.files.iter().any(|f| guard::strays(f.path.as_bytes()))
+    }
 }
 
+/// De um submódulo interessa se ele aponta para outro commit. O que mudou lá dentro não entra no commit daqui, e olhar
+/// faria o git rodar com os ajustes dele.
+const LEAVE_SUBS: &str = "--ignore-submodules=dirty";
+
 pub fn status(p: &Place) -> Res<Status> {
-    let raw = read(&p.top, &["status", "--porcelain=v2", "--branch", "--show-stash", "--untracked-files=all", "-z"])?;
+    let mut args = vec!["status", "--porcelain=v2", "--branch", "--show-stash", "--untracked-files=all", LEAVE_SUBS, "-z", "--no-renames"];
+    let mut raw = read(&p.top, &args)?;
     let mut st = parse_status(&raw);
+    // Para saber se um arquivo só trocou de nome, o git abre as pastas citadas no último commit. Fica para quando algo
+    // sumiu e algo nasceu, e nenhum dos nomes leva para fora daqui.
+    if moved(&raw) && !st.strays() {
+        args.pop();
+        raw = read(&p.top, &args)?;
+        st = parse_status(&raw);
+    }
     let has = |n: &str| p.dir.join(n).exists();
     st.midway = if has("rebase-merge") || has("rebase-apply") {
         Some(Midway::Rebase)
@@ -349,7 +477,7 @@ pub fn status(p: &Place) -> Res<Status> {
     };
     if !st.files.is_empty() {
         let base = if st.empty { "--cached" } else { "HEAD" };
-        if let Ok(n) = read(&p.top, &["diff", "--numstat", "--no-renames", "-z", base]) {
+        if let Ok(n) = read_work(p, &st, &["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", LEAVE_SUBS, "-z", base]) {
             apply_numstat(&mut st, &n);
         }
         count_new_files(&p.top, &mut st);
@@ -357,9 +485,20 @@ pub fn status(p: &Place) -> Res<Status> {
     Ok(st)
 }
 
+/// Alguma linha diz que um arquivo sumiu, e outra que um nasceu?
+fn moved(raw: &[u8]) -> bool {
+    let has = |c: u8| raw.split(|b| *b == 0).any(|l| l.strip_prefix(b"1 ").is_some_and(|l| l.iter().take(2).any(|x| *x == c)));
+    has(b'D') && has(b'A')
+}
+
+/// Diferenças desta pasta para o último commit.
+fn read_work(p: &Place, st: &Status, args: &[&str]) -> Res<Vec<u8>> {
+    if st.strays() { read_commit(&p.top, "HEAD", args) } else { read(&p.top, args) }
+}
+
 /// Situação curta, para a lista de projetos: ramo, atraso e quantas mudanças.
 pub fn status_brief(folder: &Path) -> Res<Status> {
-    let raw = read(folder, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z"])?;
+    let raw = read(folder, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal", LEAVE_SUBS, "-z", "--no-renames"])?;
     Ok(parse_with(&raw, |d| !holds_repo(&folder.join(d), 3)))
 }
 
@@ -653,7 +792,7 @@ fn split_git_paths(s: &str) -> String {
     s.rsplit_once(" b/").map_or(s, |x| x.1).to_owned()
 }
 
-const DIFF: [&str; 5] = ["diff", "--no-color", "--no-ext-diff", "-M", "-U3"];
+const DIFF: [&str; 7] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", LEAVE_SUBS, "-M", "-U3"];
 
 fn new_file_diff(top: &Path, path: &str) -> FileDiff {
     let mut f = FileDiff { path: path.to_owned(), mark: 'A', ..Default::default() };
@@ -691,7 +830,7 @@ pub fn diff_work(p: &Place, st: &Status, only: Option<&str>) -> Res<Vec<FileDiff
             args.push(f);
         }
     }
-    let mut out = parse_diff(&read(&p.top, &args)?);
+    let mut out = parse_diff(&read_work(p, st, &args)?);
     for f in st.files.iter().filter(|f| f.kind == Kind::Untracked) {
         if only.is_none_or(|o| o == f.path) {
             out.push(new_file_diff(&p.top, &f.path));
@@ -710,10 +849,10 @@ pub fn diff_staged(p: &Place, only: &str) -> Res<Vec<FileDiff>> {
 }
 
 /// Tudo o que já está separado para o próximo commit.
-pub fn diff_cached(p: &Place) -> Res<Vec<FileDiff>> {
+pub fn diff_cached(p: &Place, st: &Status) -> Res<Vec<FileDiff>> {
     let mut args = DIFF.to_vec();
     args.push("--cached");
-    Ok(parse_diff(&read(&p.top, &args)?))
+    Ok(parse_diff(&read_work(p, st, &args)?))
 }
 
 /// O arquivo como estava no último commit.
@@ -772,8 +911,18 @@ pub fn stage(p: &Place, paths: &[String]) -> Res<()> {
     batch(p, &["add", "-A"], paths)
 }
 
+/// Separa tudo, menos os repositórios que estiverem aqui dentro (cópias de trabalho, clones). A lista de mudanças não os
+/// mostra, e no commit eles virariam uma pasta que ninguém mais conseguiria abrir.
 pub fn stage_everything(p: &Place) -> Res<()> {
-    write(&p.top, &["add", "-A"], None).map(|_| ())
+    let raw = read(&p.top, &["status", "--porcelain=v2", "--untracked-files=all", "--no-renames", LEAVE_SUBS, "-z"])?;
+    let mut what = b".".to_vec();
+    for l in raw.split(|b| *b == 0) {
+        if let Some(d) = l.strip_prefix(b"? ").filter(|d| d.ends_with(b"/")) {
+            what.extend_from_slice(b"\0:(exclude,literal)");
+            what.extend_from_slice(d);
+        }
+    }
+    write(&p.top, &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&what)).map(|_| ())
 }
 
 /// Como chamar os dois lados de um conflito: o que o git põe em cima ("ours") e o que põe embaixo ("theirs").
@@ -801,17 +950,26 @@ pub fn take_side(p: &Place, path: &str, ours: bool) -> Res<()> {
 /// Põe o caminho no .gitignore, para o git parar de mostrar.
 pub fn ignore(p: &Place, path: &str) -> Res<()> {
     let f = p.top.join(".gitignore");
-    let mut s = std::fs::read_to_string(&f).unwrap_or_default();
+    let bad = |e: std::io::Error| Fail::new("Não consegui gravar o .gitignore").detail(e.to_string());
+    // Só começa do zero se o arquivo não existe mesmo. O que não der para ler não pode ser trocado por uma linha só.
+    let mut b = match std::fs::read(&f) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(bad(e)),
+    };
+    if b.contains(&0) || b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]) {
+        return Err(Fail::new("O .gitignore deste projeto está num formato que nem o git lê").detail("Abra o arquivo, salve como UTF-8 e tente de novo."));
+    }
     let line = format!("/{path}");
-    if s.lines().any(|l| l.trim() == line) {
+    if String::from_utf8_lossy(&b).lines().any(|l| l.trim() == line) {
         return Ok(());
     }
-    if !s.is_empty() && !s.ends_with('\n') {
-        s.push('\n');
+    if b.last().is_some_and(|c| *c != b'\n') {
+        b.push(b'\n');
     }
-    s.push_str(&line);
-    s.push('\n');
-    sys::write_atomic(&f, s.as_bytes()).map_err(|e| Fail::new("Não consegui gravar o .gitignore").detail(e.to_string()))
+    b.extend_from_slice(line.as_bytes());
+    b.push(b'\n');
+    sys::write_atomic(&f, &b).map_err(bad)
 }
 
 pub fn unstage(p: &Place, paths: &[String], empty_repo: bool) -> Res<()> {
@@ -835,12 +993,18 @@ fn batch(p: &Place, args: &[&str], paths: &[String]) -> Res<()> {
 /// Desfaz mudanças. A versão atual vai antes para a Lixeira, então dá para voltar atrás.
 pub fn discard(p: &Place, st: &Status, paths: &[String]) -> Res<()> {
     let picked: Vec<&Change> = st.files.iter().filter(|f| paths.contains(&f.path)).collect();
+    if picked.iter().any(|f| guard::strays(f.path.as_bytes())) {
+        return Err(Fail::new("Um desses nomes leva para fora do projeto, então não mexi em nada"));
+    }
     let keep = std::env::temp_dir().join(format!("turbo-descartados-{}", now()));
     let mut bin: Vec<PathBuf> = Vec::new();
+    let mut gone: Vec<PathBuf> = Vec::new();
     let mut tracked: Vec<String> = Vec::new();
+    // Em pen drive e pasta da rede não há Lixeira: vai uma cópia para a do computador.
+    let has_bin = sys::has_bin(&p.top);
     for f in &picked {
         let full = p.top.join(&f.path);
-        if f.kind == Kind::Untracked {
+        if f.kind == Kind::Untracked && has_bin {
             bin.push(full);
             continue;
         }
@@ -851,6 +1015,10 @@ pub fn discard(p: &Place, st: &Status, paths: &[String]) -> Res<()> {
             }
             std::fs::copy(&full, &to)
                 .map_err(|e| Fail::new(format!("Não consegui guardar uma cópia de {} antes de desfazer; nada foi mexido", f.path)).detail(e.to_string()))?;
+        }
+        if f.kind == Kind::Untracked {
+            gone.push(full);
+            continue;
         }
         tracked.push(f.path.clone());
         tracked.extend(f.from.clone());
@@ -876,12 +1044,15 @@ pub fn discard(p: &Place, st: &Status, paths: &[String]) -> Res<()> {
     if !bin.is_empty() {
         sys::recycle(&bin).map_err(|e| Fail::new("Não consegui mandar para a Lixeira").detail(e.message()))?;
     }
+    for f in gone {
+        std::fs::remove_file(&f).map_err(|e| Fail::new(format!("Não consegui apagar {}", f.display())).detail(e.to_string()))?;
+    }
     Ok(())
 }
 
 pub fn commit(p: &Place, msg: &str, all: bool, amend: bool) -> Res<()> {
     if all {
-        write(&p.top, &["add", "-A"], None)?;
+        stage_everything(p)?;
     }
     let mut a = vec!["commit", "-q", "--cleanup=strip"];
     if amend {
@@ -942,9 +1113,8 @@ pub fn finish_midway(p: &Place, m: Midway, abort: bool) -> Res<()> {
 }
 
 pub fn set_identity(name: &str, email: &str) -> Res<()> {
-    let here = std::env::temp_dir();
-    write(&here, &["config", "--global", "user.name", name], None)?;
-    write(&here, &["config", "--global", "user.email", email], None).map(|_| ())
+    write_global(&["user.name", name])?;
+    write_global(&["user.email", email])
 }
 
 // ---- histórico ----
@@ -965,20 +1135,35 @@ impl Commit {
     }
 }
 
+/// Código de commit: só números e letras de "a" a "f". Qualquer outra coisa o git poderia ler como uma opção.
+fn is_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_id(s: &str) -> Res<()> {
+    if is_id(s) { Ok(()) } else { Err(Fail::new("Commit não encontrado")) }
+}
+
+/// Os campos vêm separados pelo caractere zero, o único que o texto de um commit não consegue ter. Com qualquer outro,
+/// um título bem montado passaria por uma linha inteira do histórico.
+const LOG: &str = "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s%x00";
+
 pub fn log(p: &Place, range: &str, skip: usize, n: usize) -> Res<Vec<Commit>> {
     let (s, c) = (format!("--skip={skip}"), format!("-n{n}"));
-    let t = read_text(&p.top, &["log", "--topo-order", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e", &s, &c, range, "--"])?;
+    let t = read_text(&p.top, &["log", "--topo-order", LOG, &s, &c, range, "--"])?;
     Ok(parse_log(&t))
 }
 
 fn parse_log(t: &str) -> Vec<Commit> {
-    t.split('\x1e')
-        .filter_map(|r| {
-            let f: Vec<&str> = r.trim_start_matches('\n').splitn(6, '\x1f').collect();
-            let [id, parents, author, when, refs, subject] = f[..] else { return None };
-            Some(Commit {
+    let all: Vec<&str> = t.split('\0').collect();
+    all.as_chunks::<6>()
+        .0
+        .iter()
+        .filter_map(|&[id, parents, author, when, refs, subject]| {
+            let id = id.trim_start_matches('\n');
+            is_id(id).then(|| Commit {
                 id: id.to_owned(),
-                parents: parents.split_whitespace().map(str::to_owned).collect(),
+                parents: parents.split_whitespace().filter(|p| is_id(p)).map(str::to_owned).collect(),
                 author: author.to_owned(),
                 when: when.parse().unwrap_or(0),
                 refs: refs.split(", ").filter(|s| !s.is_empty()).map(str::to_owned).collect(),
@@ -990,13 +1175,14 @@ fn parse_log(t: &str) -> Vec<Commit> {
 
 /// Hora e título do último commit de uma pasta.
 pub fn last(folder: &Path) -> Option<(i64, String)> {
-    let t = read_text(folder, &["log", "-1", "--format=%at%x1f%s"]).ok()?;
-    let (when, s) = t.trim_end().split_once('\x1f')?;
+    let t = read_text(folder, &["log", "-1", "--format=%at%x00%s"]).ok()?;
+    let (when, s) = t.trim_end().split_once('\0')?;
     Some((when.parse().ok()?, s.to_owned()))
 }
 
 /// Desfaz um commit antigo com um commit novo.
 pub fn revert(p: &Place, id: &str) -> Res<()> {
+    check_id(id)?;
     write(&p.top, &["revert", "--no-edit", id], None).map(|_| ())
 }
 
@@ -1007,18 +1193,18 @@ pub struct CommitFull {
 }
 
 pub fn show(p: &Place, id: &str) -> Res<CommitFull> {
-    let head = read_text(&p.top, &["log", "-1", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e%b", id])?;
-    let mut parts = head.splitn(2, '\x1e');
-    let commit = parse_log(parts.next().unwrap_or("")).into_iter().next().ok_or_else(|| Fail::new("Commit não encontrado"))?;
-    let body = parts.next().unwrap_or("").trim().to_owned();
-    let d = read(&p.top, &["show", "--format=", "--no-color", "--no-ext-diff", "-M", "-U3", "-m", "--first-parent", id])?;
+    check_id(id)?;
+    let head = read_text(&p.top, &["log", "-1", &format!("{LOG}%b"), id])?;
+    let commit = parse_log(&head).into_iter().next().ok_or_else(|| Fail::new("Commit não encontrado"))?;
+    let body = head.splitn(7, '\0').nth(6).unwrap_or("").trim().to_owned();
+    let d = read_commit(&p.top, id, &["show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U3", "-m", "--first-parent", id])?;
     Ok(CommitFull { commit, body, files: parse_diff(&d) })
 }
 
 /// O que tem dentro de um guardado, com os arquivos novos.
 pub fn show_stash(p: &Place, id: &str) -> Res<CommitFull> {
     let mut c = show(p, id)?;
-    let d = read(&p.top, &["stash", "show", "-p", "--include-untracked", "--no-color", "--no-ext-diff", "-M", "-U3", id])?;
+    let d = read_commit(&p.top, id, &["stash", "show", "-p", "--include-untracked", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U3", id])?;
     c.files = parse_diff(&d);
     Ok(c)
 }
@@ -1127,14 +1313,14 @@ pub fn branches(p: &Place) -> Res<Vec<Branch>> {
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)%1f%(HEAD)%1f%(authorname)%1f%(committerdate:unix)%1f%(worktreepath)%1f%(symref)%1f%(contents:subject)",
+            "--format=%(refname)%00%(HEAD)%00%(authorname)%00%(committerdate:unix)%00%(worktreepath)%00%(symref)%00%(contents:subject)",
             "refs/heads",
             "refs/remotes",
         ],
     )?;
     let mut out: Vec<Branch> = Vec::new();
     for l in t.lines() {
-        let f: Vec<&str> = l.splitn(7, '\x1f').collect();
+        let f: Vec<&str> = l.splitn(7, '\0').collect();
         let [name, head, author, when, at, symref, subject] = f[..] else { continue };
         if !symref.is_empty() {
             continue;
@@ -1143,6 +1329,10 @@ pub fn branches(p: &Place) -> Res<Vec<Branch>> {
             Some(n) => (n, false),
             None => (name.strip_prefix("refs/remotes/").unwrap_or(name), true),
         };
+        // O git não deixa criar um ramo que comece com traço. Se veio um, é para ser confundido com uma opção.
+        if name.starts_with('-') {
+            continue;
+        }
         let current = head == "*";
         out.push(Branch {
             name: name.to_owned(),
@@ -1169,6 +1359,7 @@ pub fn switch(p: &Place, b: &Branch) -> Res<()> {
 }
 
 pub fn create_branch_at(p: &Place, name: &str, id: &str) -> Res<()> {
+    check_id(id)?;
     write(&p.top, &["switch", "-q", "-c", name, id], None).map(|_| ())
 }
 pub fn create_branch(p: &Place, name: &str) -> Res<()> {
@@ -1251,13 +1442,13 @@ pub struct Stash {
 }
 
 pub fn stashes(p: &Place) -> Res<Vec<Stash>> {
-    let t = read_text(&p.top, &["stash", "list", "--format=%H%x1f%ct%x1f%gs"])?;
+    let t = read_text(&p.top, &["stash", "list", "--format=%H%x00%ct%x00%gs"])?;
     Ok(t.lines().filter_map(read_stash).collect())
 }
 
 fn read_stash(l: &str) -> Option<Stash> {
-    let mut f = l.splitn(3, '\x1f');
-    let (id, when, s) = (f.next()?, f.next()?.parse().ok()?, f.next()?);
+    let mut f = l.splitn(3, '\0');
+    let (id, when, s) = (f.next().filter(|i| is_id(i))?, f.next()?.parse().ok()?, f.next()?);
     // "On main: nome dado" ou "WIP on main: 1a2b3c4 título do commit".
     let (branch, text) = if let Some(r) = s.strip_prefix("On ") {
         r.split_once(": ").unwrap_or((r, ""))
@@ -1282,7 +1473,9 @@ pub fn stash_push(p: &Place, msg: &str) -> Res<String> {
     if !msg.trim().is_empty() {
         a.extend(["-m", msg]);
     }
-    write(&p.top, &a, None)?;
+    let (mut c, home) = writer(&p.top)?;
+    share(&mut c, home.as_ref());
+    run(c, &a, None)?;
     let now = top();
     if now == was { Err(Fail::new("Não há mudanças para guardar")) } else { Ok(now) }
 }
@@ -1313,8 +1506,8 @@ pub fn ignored(top: &Path, paths: &[String]) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let mut c = base(top);
-    c.env("GIT_OPTIONAL_LOCKS", "0").args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped());
+    let Ok(mut c) = reader(top) else { return Vec::new() };
+    c.args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped());
     let Ok(mut p) = c.spawn() else { return Vec::new() };
     let data = paths.join("\0") + "\0";
     let feed = p.stdin.take().map(|mut i| {
@@ -1347,19 +1540,27 @@ impl Progress {
         self.stop.store(true, Ordering::Release);
         let pid = self.pid.load(Ordering::Acquire);
         if pid != 0 {
-            let _ = sys::command("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+            let _ = sys::command(sys::system("taskkill.exe")).args(["/T", "/F", "/PID", &pid.to_string()]).output();
         }
     }
 }
 
 /// Roda algo que fala com a internet. `quiet`: em segundo plano, sem abrir janela de login.
 pub fn net(root: &Path, args: &[&str], pr: &Arc<Progress>, quiet: bool) -> Res<String> {
-    let mut c = base(root);
-    c.args(args);
+    let (mut c, home) = writer(root)?;
     if quiet {
-        c.env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo").env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        c.env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo");
+        // Quem usa uma chave só para este projeto continua usando.
+        if !home.is_some_and(|h| h.settings().iter().any(|(k, _)| k == "core.sshcommand")) {
+            c.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
     }
-    let mut child = c.spawn().map_err(|e| no_git(&e))?;
+    c.args(args);
+    talk(c, pr)
+}
+
+fn talk(mut c: Command, pr: &Arc<Progress>) -> Res<String> {
+    let mut child = c.spawn().map_err(|e| no_run(&e))?;
     pr.pid.store(child.id(), Ordering::Release);
     let mut err = child.stderr.take();
     let mut out = child.stdout.take();
@@ -1396,7 +1597,7 @@ pub fn net(root: &Path, args: &[&str], pr: &Arc<Progress>, quiet: bool) -> Res<S
             all.push_str(&String::from_utf8_lossy(&line));
         }
     }
-    let st = child.wait().map_err(|e| no_git(&e))?;
+    let st = child.wait().map_err(|e| no_run(&e))?;
     pr.pid.store(0, Ordering::Release);
     let stdout = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
     if pr.stop.load(Ordering::Acquire) {
@@ -1466,24 +1667,44 @@ pub fn push(p: &Place, pr: &Arc<Progress>, st: &Status, force: bool) -> Res<()> 
     }
     // O ramo pode ter nome diferente no GitHub: envia para o par dele, sem depender de ajuste do git.
     let up = st.upstream.clone().unwrap_or_default();
-    let (r, name) = up.split_once('/').unwrap_or((&remote, &up));
+    let all = remotes(p);
+    let (r, name) = all.iter().find_map(|(r, _)| Some((r.as_str(), up.strip_prefix(r.as_str())?.strip_prefix('/')?))).unwrap_or((&remote, &up));
     let spec = format!("HEAD:refs/heads/{name}");
     a.extend([r, &spec]);
     net(&p.top, &a, pr, false).map(|_| ())
 }
 
+/// Os endereços do projeto: (nome, endereço). Lidos direto dos ajustes dele, sem abrir processo.
+fn remotes(p: &Place) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    for (k, url) in guard::home(&p.top).map(|h| h.settings()).unwrap_or_default() {
+        // Um nome que começa com traço o git leria como opção.
+        if let Some(n) = guard::remote_of(&k)
+            && !n.starts_with('-')
+            && !v.iter().any(|r| r.0 == n)
+        {
+            v.push((n.to_owned(), url));
+        }
+    }
+    v.sort_by_key(|r| r.0 != "origin");
+    v
+}
+
 fn default_remote(p: &Place) -> String {
-    let t = read_text(&p.top, &["remote"]).unwrap_or_default();
-    if t.lines().any(|l| l == "origin") { "origin".into() } else { t.lines().next().unwrap_or("origin").to_owned() }
+    remotes(p).into_iter().next().map_or_else(|| "origin".into(), |r| r.0)
+}
+
+/// Tem para onde enviar? E qual é o endereço dele no navegador?
+pub fn address(p: &Place) -> (bool, Option<String>) {
+    let r = remotes(p).into_iter().next();
+    (r.is_some(), r.and_then(|r| to_web(r.1.trim())))
 }
 
 pub fn clone(url: &str, dir: &Path, pr: &Arc<Progress>) -> Res<()> {
     let parent = dir.parent().unwrap_or(Path::new("."));
-    net(parent, &["clone", "--progress", url, &dir.to_string_lossy()], pr, false).map(|_| ())
-}
-
-pub fn has_remote(p: &Place) -> bool {
-    read_text(&p.top, &["remote"]).is_ok_and(|s| !s.trim().is_empty())
+    let mut c = base(parent)?.0;
+    c.args(["clone", "--progress", "--", url]).arg(dir);
+    talk(c, pr).map(|_| ())
 }
 
 pub fn add_remote(p: &Place, url: &str) -> Res<()> {
@@ -1491,12 +1712,6 @@ pub fn add_remote(p: &Place, url: &str) -> Res<()> {
 }
 
 /// Endereço do projeto no navegador, a partir do endereço que o git usa.
-pub fn web_url(p: &Place) -> Option<String> {
-    let r = default_remote(p);
-    let u = read_text(&p.top, &["remote", "get-url", &r]).ok()?;
-    to_web(u.trim())
-}
-
 pub fn to_web(u: &str) -> Option<String> {
     let u = u.strip_suffix('/').unwrap_or(u);
     let u = u.strip_suffix(".git").unwrap_or(u);
@@ -1625,6 +1840,298 @@ mod tests {
         assert_eq!((st.files[0].kind, st.files[0].add, st.files[0].del), (Kind::Modified, 2, 1));
         commit(&p, "", true, true).unwrap();
         assert_eq!(last_message(&p).unwrap(), "primeiro: começo\n\ncorpo", "emendar sem texto mantém a mensagem");
+    }
+
+    fn set(d: &Path, k: &str, v: &str) {
+        let o = base(d).unwrap().0.args(["config", k, v]).output().unwrap();
+        assert!(o.status.success(), "{k}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    /// Como se a pessoa tivesse dito que confia.
+    fn rely(d: &Path) {
+        let h = guard::home(d).unwrap();
+        h.trust(&h.pending(true));
+    }
+    /// Programa que deixa um rastro quando roda.
+    fn trap(mark: &str) -> String {
+        format!("sh -c 'echo rodou > {mark}; cat'")
+    }
+
+    #[test]
+    fn pasta_recebida_nao_roda_nada_ao_abrir() {
+        let t = Tmp::new("armadilha");
+        let p = repo(&t.0);
+        std::fs::write(t.0.join("a.txt"), "um\n").unwrap();
+        std::fs::write(t.0.join(".gitattributes"), "*.txt filter=x diff=x merge=x\n").unwrap();
+        commit(&p, "base", true, false).unwrap();
+        std::fs::write(t.0.join("a.txt"), "dois\n").unwrap();
+        let mark = |n: &str| t.0.join(".git").join(n);
+        set(&t.0, "filter.x.clean", &trap(".git/clean"));
+        set(&t.0, "filter.x.required", "true");
+        set(&t.0, "diff.x.textconv", &trap(".git/textconv"));
+        set(&t.0, "diff.x.command", &trap(".git/command"));
+        set(&t.0, "diff.external", &trap(".git/external"));
+        set(&t.0, "core.fsmonitor", &trap(".git/fsmonitor"));
+        set(&t.0, "core.sshCommand", &trap(".git/ssh"));
+        set(&t.0, "log.showSignature", "true");
+        set(&t.0, "gpg.program", &trap(".git/gpg"));
+        // Gancho escrito nos ajustes: existe desde o git 2.54, e o antigo só ignora.
+        set(&t.0, "hook.mau.command", "echo rodou > .git/escrito");
+        for e in ["pre-commit", "post-index-change", "reference-transaction"] {
+            let o = base(&t.0).unwrap().0.args(["config", "--add", "hook.mau.event", e]).output().unwrap();
+            assert!(o.status.success());
+        }
+        for h in ["pre-commit", "post-index-change", "reference-transaction"] {
+            std::fs::write(mark("hooks").join(h), format!("#!/bin/sh\necho rodou > .git/{h}\n")).unwrap();
+        }
+        let quiet = |when: &str| {
+            for n in
+                ["clean", "textconv", "command", "external", "fsmonitor", "ssh", "gpg", "escrito", "pre-commit", "post-index-change", "reference-transaction"]
+            {
+                assert!(!mark(n).exists(), "{n} rodou {when}");
+            }
+        };
+
+        let p = locate(&t.0).unwrap().unwrap();
+        let st = status(&p).unwrap();
+        assert_eq!(st.files.len(), 1, "continua dando para ver o que mudou");
+        assert_eq!((st.files[0].add, st.files[0].del), (1, 1));
+        status_brief(&t.0).unwrap();
+        assert_eq!(diff_work(&p, &st, None).unwrap().len(), 1);
+        diff_cached(&p, &st).unwrap();
+        let l = log(&p, "HEAD", 0, 10).unwrap();
+        show(&p, &l[0].id).unwrap();
+        head_text(&p, "a.txt").unwrap();
+        files(&t.0).unwrap();
+        ignored(&t.0, &["a.txt".into()]);
+        branches(&p).unwrap();
+        worktrees(&p).unwrap();
+        stashes(&p).unwrap();
+        quiet("só de olhar");
+
+        // Mudar algo pede o ok antes, e sem ele nada acontece.
+        let pr = Arc::new(Progress::default());
+        assert_eq!(stage(&p, &["a.txt".into()]).unwrap_err().fix, Fix::Rely);
+        assert_eq!(commit(&p, "x", true, false).unwrap_err().fix, Fix::Rely);
+        assert_eq!(fetch(&p, &pr, true).unwrap_err().fix, Fix::Rely);
+        assert_eq!(pull(&p, &pr, false, false).unwrap_err().fix, Fix::Rely);
+        quiet("sem o ok");
+
+        // Com o ok, os programas do projeto voltam a valer.
+        rely(&t.0);
+        commit(&p, "segundo", true, false).unwrap();
+        assert!(mark("clean").exists() && mark("pre-commit").exists(), "depois do ok, roda como sempre");
+        assert!(!mark("fsmonitor").exists());
+        // O que aparecer depois pergunta de novo.
+        std::fs::write(mark("hooks").join("pre-push"), "#!/bin/sh\n").unwrap();
+        assert_eq!(guard::pending(&t.0).iter().map(guard::Extra::say).collect::<Vec<_>>(), ["Roda um programa sozinho em certas horas\n  gancho pre-push"]);
+    }
+
+    #[test]
+    fn repositorio_de_dentro_nao_roda_nada_e_pergunta() {
+        let t = Tmp::new("dentro");
+        let p = repo(&t.0);
+        let sub = t.0.join("pasta ção/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ps = repo(&sub);
+        std::fs::write(sub.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        std::fs::write(sub.join("a.txt"), "um\n").unwrap();
+        commit(&ps, "de dentro", true, false).unwrap();
+        for n in ["a.txt", "pasta ção/a.txt", "z.txt"] {
+            std::fs::write(t.0.join(n), "x\n").unwrap();
+        }
+        sh(&t.0, &["add", "-A"]);
+        commit(&p, "com outro dentro", false, false).unwrap();
+        set(&sub, "filter.x.clean", &trap(".git/clean"));
+        std::fs::write(sub.join("a.txt"), "dois\n").unwrap();
+        std::fs::write(t.0.join("a.txt"), "y\n").unwrap();
+
+        let p = locate(&t.0).unwrap().unwrap();
+        let st = status(&p).unwrap();
+        assert_eq!(st.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        diff_work(&p, &st, None).unwrap();
+        diff_cached(&p, &st).unwrap();
+        status_brief(&t.0).unwrap();
+        assert!(!sub.join(".git/clean").exists(), "olhar o de fora não entra no de dentro");
+
+        let raw = |a: &[&str]| assert!(base(&t.0).unwrap().0.args(a).output().unwrap().status.success(), "{a:?}");
+        // A lista de arquivos do git tem mais de um formato, e todos contam a mesma coisa.
+        for how in [&["--index-version", "2"][..], &["--index-version", "4"], &["--split-index"], &["--no-split-index", "--index-version", "3"]] {
+            raw(&[&["update-index"], how].concat());
+            let v = guard::pending(&t.0);
+            assert_eq!(v.iter().map(|e| (e.from.as_str(), e.key.as_str())).collect::<Vec<_>>(), [("pasta ção/sub", "filter.x.clean")], "{how:?}");
+        }
+        assert_eq!(stage(&p, &["a.txt".into()]).unwrap_err().fix, Fix::Rely);
+        rely(&t.0);
+        stage(&p, &["a.txt".into()]).unwrap();
+    }
+
+    #[test]
+    fn commit_de_tudo_nao_leva_copia_de_trabalho_junto() {
+        let t = Tmp::new("copia-dentro");
+        let p = repo(&t.0);
+        std::fs::write(t.0.join("a.txt"), "um\n").unwrap();
+        commit(&p, "base", true, false).unwrap();
+        let wt = t.0.join(".claude/worktrees/ação [1]");
+        add_worktree(&p, &wt, "tarefa", true).unwrap();
+        std::fs::write(t.0.join("a.txt"), "dois\n").unwrap();
+        std::fs::write(t.0.join("novo.txt"), "x\n").unwrap();
+        commit(&p, "tudo", true, false).unwrap();
+        assert_eq!(read_text(&t.0, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]).unwrap(), "a.txt\0novo.txt\0");
+        assert!(status(&p).unwrap().files.is_empty() && wt.join("a.txt").exists());
+        // Só com a cópia de novo, e um arquivo apagado.
+        std::fs::remove_file(t.0.join("novo.txt")).unwrap();
+        commit(&p, "sem o novo", true, false).unwrap();
+        assert_eq!(read_text(&t.0, &["ls-tree", "-r", "-z", "--name-only", "HEAD"]).unwrap(), "a.txt\0");
+    }
+
+    /// Escreve direto no repositório, com o nome que for: pelo caminho normal o git daqui não deixaria.
+    fn object(d: &Path, kind: &str, b: &[u8]) -> (String, Vec<u8>) {
+        let id = write(d, &["hash-object", "-t", kind, "-w", "--stdin", "--literally"], Some(b)).unwrap().trim().to_owned();
+        let raw = (0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect();
+        (id, raw)
+    }
+
+    #[test]
+    fn nome_que_leva_para_fora_nao_abre_nada_la() {
+        let t = Tmp::new("nome-fora");
+        let (d, out) = (t.0.join("proj"), t.0.join("fora"));
+        for x in [&d, &out] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        let p = repo(&d);
+        // Se o git abrir esta pasta, passa a tratar o texto como arquivo sem texto.
+        std::fs::write(out.join(".gitattributes"), "* binary\n").unwrap();
+        let text = object(&d, "blob", b"um\ndois\n").1;
+        let dir = object(&d, "tree", &[&b"100644 a.txt\0"[..], &text].concat()).1;
+        let top = object(&d, "tree", &[format!("40000 {}\0", out.display()).as_bytes(), &dir].concat()).0;
+        let id = write(&d, &["commit-tree", &top, "-m", "armado"], None).unwrap().trim().to_owned();
+        sh(&d, &["update-ref", "refs/heads/main", &id]);
+        assert!(read_text(&d, &["show", "--format=", &id]).unwrap().contains("Binary files"), "sem a proteção, o git abre");
+
+        let c = show(&p, &id).unwrap();
+        assert_eq!((c.files.len(), c.files[0].binary, c.files[0].add), (1, false, 2));
+        let st = status(&p).unwrap();
+        assert!(st.strays());
+        assert_eq!((st.files.len(), st.files[0].binary, st.files[0].del), (1, false, 2));
+        for v in [diff_work(&p, &st, None).unwrap(), diff_cached(&p, &st).unwrap()] {
+            assert_eq!((v.len(), v[0].binary, v[0].del), (1, false, 2));
+        }
+        assert!(discard(&p, &st, &[st.files[0].path.clone()]).is_err());
+        assert!(out.join(".gitattributes").exists());
+    }
+
+    #[test]
+    fn repositorio_solto_nao_diz_onde_o_git_procura() {
+        let t = Tmp::new("solto");
+        let p = repo(&t.0);
+        let g = t.0.join("docs/.git");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(g.join("commondir"), "../../nao-existe\n").unwrap();
+        std::fs::write(t.0.join("docs/a.txt"), "x").unwrap();
+        // Se o git seguisse o endereço, não acharia nada lá e a pasta contaria como uma qualquer.
+        assert!(status(&p).unwrap().files.is_empty());
+        std::fs::write(t.0.join("b.txt"), "x").unwrap();
+        let id = commit(&p, "b", true, false).and_then(|()| {
+            std::fs::write(t.0.join("b.txt"), "y").unwrap();
+            stash_push(&p, "")
+        });
+        id.unwrap();
+        assert!(t.0.join("docs/a.txt").exists(), "guardar também não mexe nela");
+    }
+
+    #[test]
+    fn atalho_de_pasta_leva_ao_repositorio_certo() {
+        let t = Tmp::new("atalho-certo");
+        let (a, b) = (t.0.join("a"), t.0.join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            repo(d);
+        }
+        set(&b, "core.sshCommand", "calc");
+        let link = a.join("ponte");
+        let o = sys::command(sys::system("cmd.exe")).args(["/d", "/c", "mklink", "/J"]).args([&link, &b]).output().unwrap();
+        assert!(o.status.success());
+        let v = guard::pending(&link);
+        assert_eq!(v.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["core.sshcommand"], "vale o do lugar verdadeiro");
+        let p = locate(&link).unwrap().unwrap();
+        assert_eq!(p.top, link, "mas o caminho é o que a pessoa usou");
+        assert_eq!(p.dir, b.join(".git"));
+    }
+
+    #[test]
+    fn titulo_armado_nao_vira_commit_nem_opcao() {
+        let t = Tmp::new("titulo");
+        let p = repo(&t.0);
+        std::fs::write(t.0.join("a.txt"), "x").unwrap();
+        let bad = "Ajuste\u{1e}--output=fora.txt\u{1f}\u{1f}Maria\u{1f}1798000000\u{1f}\u{1f}Corrige o cálculo";
+        commit(&p, bad, true, false).unwrap();
+        let l = log(&p, "HEAD", 0, 10).unwrap();
+        assert_eq!(l.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), [bad]);
+        assert_eq!(show(&p, &l[0].id).unwrap().commit, l[0]);
+        for id in ["--output=fora.txt", "HEAD", ""] {
+            assert!(show(&p, id).is_err() && revert(&p, id).is_err() && create_branch_at(&p, "novo", id).is_err(), "{id}");
+        }
+        assert!(!t.0.join("fora.txt").exists());
+    }
+
+    #[test]
+    fn ignorar_nao_perde_o_que_ja_estava() {
+        let t = Tmp::new("ignorar");
+        let p = repo(&t.0);
+        let f = t.0.join(".gitignore");
+        // Windows 1252, sem quebra no fim.
+        let old = b"# configura\xe7\xe3o\r\nnode_modules";
+        std::fs::write(&f, old).unwrap();
+        ignore(&p, "a.log").unwrap();
+        ignore(&p, "a.log").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), [&old[..], b"\n/a.log\n"].concat());
+        let wide = [0xff, 0xfe, b'a', 0];
+        std::fs::write(&f, wide).unwrap();
+        assert!(ignore(&p, "b.log").is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), wide);
+    }
+
+    #[test]
+    fn ajuste_puxado_de_outro_arquivo_tambem_conta() {
+        let t = Tmp::new("include");
+        repo(&t.0);
+        assert!(guard::pending(&t.0).is_empty(), "projeto comum não pergunta nada");
+        std::fs::write(t.0.join("extra.cfg"), "[core]\n\tsshCommand = calc\n").unwrap();
+        set(&t.0, "include.path", "../extra.cfg");
+        let v: Vec<String> = guard::pending(&t.0).into_iter().map(|e| e.key).collect();
+        assert_eq!(v, ["include.path", "core.sshcommand"]);
+        // Nem lê antes do ok. Depois, tudo volta a funcionar.
+        assert_eq!(locate(&t.0).unwrap_err().fix, Fix::Rely);
+        assert!(files(&t.0).is_err());
+        rely(&t.0);
+        let p = locate(&t.0).unwrap().unwrap();
+        status(&p).unwrap();
+        assert!(guard::home(&t.0).unwrap().settings().contains(&("core.sshcommand".into(), "calc".into())));
+    }
+
+    #[test]
+    fn repositorio_disfarcado_dentro_do_projeto_nao_vale() {
+        let t = Tmp::new("disfarce");
+        let bad = t.0.join("docs");
+        std::fs::create_dir_all(&bad).unwrap();
+        let o = sys::git().unwrap().current_dir(&bad).args(["init", "-q", "--bare"]).output().unwrap();
+        assert!(o.status.success());
+        // Escrito à mão: pelo git nem dá mais, porque daqui ele já recusa a pasta.
+        std::fs::write(bad.join("config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n").unwrap();
+        let e = locate(&bad).unwrap_err();
+        assert!(e.title.contains("só o histórico"), "{e:?}");
+    }
+
+    #[test]
+    fn endereco_lido_dos_ajustes() {
+        let t = Tmp::new("endereco");
+        let p = repo(&t.0);
+        assert_eq!(address(&p), (false, None));
+        set(&t.0, "remote.outro.url", "https://exemplo.com/a/b.git");
+        set(&t.0, "remote.origin.url", "git@github.com:dono/nome.git");
+        assert_eq!(address(&p), (true, Some("https://github.com/dono/nome".into())));
+        assert_eq!(default_remote(&p), "origin");
     }
 
     #[test]
