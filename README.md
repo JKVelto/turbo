@@ -49,6 +49,7 @@ Medido na versão 1.0, num Ryzen 5 7600X com Windows 11. A tela é desenhada pel
 
 1. Baixe o `Turbo.exe` na página de [versões](https://github.com/JKVelto/turbo/releases/latest) e guarde onde quiser.
 2. Abra. Como o programa não tem assinatura paga, o Windows pode avisar que não o conhece: clique em **Mais informações** e em **Executar assim mesmo**.
+3. Na primeira vez ele procura sozinho as pastas onde ficam os seus projetos. Se faltar alguma, acrescente em **Pastas de projetos**, no pé da Garagem.
 
 Precisa do [Git para Windows](https://git-scm.com/download/win). Para clonar e publicar pelo menu, o Turbo usa o login do [GitHub CLI](https://cli.github.com) ou o que o Git já tem guardado. Foi feito para o Windows 10 (1809 ou mais novo) e o 11, e testado no 11.
 

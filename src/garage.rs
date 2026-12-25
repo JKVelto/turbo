@@ -173,9 +173,21 @@ fn find_folders() -> Vec<PathBuf> {
         })
         .collect();
     out.sort_by_key(|x| std::cmp::Reverse(x.0));
-    out.dedup_by(|a, b| same(&a.1, &b.1));
+    let mut seen = HashSet::new();
+    out.retain(|x| seen.insert(x.1.to_string_lossy().to_lowercase()));
     out.truncate(4);
     out.into_iter().map(|x| x.1).collect()
+}
+
+/// Escolhe mais uma pasta de projetos e já procura dentro dela.
+pub fn add_folder(a: &mut App) {
+    let Some(p) = sys::pick_folder(win::hwnd(), "Pasta onde ficam os projetos", None) else { return };
+    let p = clean(&p);
+    if !a.set.folders.iter().any(|f| same(f, &p)) {
+        a.set.folders.push(p);
+        a.set.save();
+    }
+    rescan(a);
 }
 
 pub fn enter(a: &mut App) {
@@ -244,14 +256,16 @@ impl App {
 
     /// Lê a situação de cada um, quatro por vez.
     fn garage_read(&mut self) {
-        let g = &mut self.garage;
-        let show = g.copies;
-        let list: VecDeque<PathBuf> =
-            g.order.iter().map(|i| &g.rows[*i]).filter(|r| r.sort == Sort::Repo || r.sort == Sort::Copy && show).map(|r| r.path.clone()).collect();
-        if list.is_empty() || g.left > 0 {
+        let g = &self.garage;
+        let wanted = |r: &&Entry| r.sort == Sort::Repo || r.sort == Sort::Copy && g.copies;
+        self.garage_load(g.order.iter().map(|i| &g.rows[*i]).filter(wanted).map(|r| r.path.clone()).collect());
+    }
+
+    fn garage_load(&mut self, list: VecDeque<PathBuf>) {
+        if list.is_empty() || self.garage.left > 0 {
             return;
         }
-        g.left = list.len();
+        self.garage.left = list.len();
         let n = list.len().min(4);
         let q = Arc::new(Mutex::new(list));
         for _ in 0..n {
@@ -643,7 +657,7 @@ fn cols(ui: &Ui, r: Rect) -> Cols {
 }
 
 pub fn draw(a: &mut App, r: Rect, focused: bool) {
-    let App { ui, acts, garage: g, mem, spaces, cur, .. } = a;
+    let App { ui, acts, garage: g, mem, spaces, cur, set, .. } = a;
     let t = ui.t.clone();
     ui.g.rect(r, t.paper);
     let w = r.w.min(ui.s(1240)) - ui.s(48);
@@ -701,7 +715,11 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
     if ahead > 0 {
         line.push(format!("{ahead} para enviar"));
     }
-    let sum = if repos.is_empty() && g.scanning { "Procurando seus projetos…".to_owned() } else { line.join(", ") };
+    let sum = match (repos.is_empty(), g.scanning) {
+        (true, true) => "Procurando seus projetos…".to_owned(),
+        (true, false) => "Nenhum projeto ainda".to_owned(),
+        _ => line.join(", "),
+    };
     let st = ui.st(t.muted);
     ui.text_in(Rect { y: head.y + ui.s(25), h: ui.s(20), ..head }, &sum, st, Align::Left);
     drop(repos);
@@ -731,6 +749,16 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
         p.cut_top(ui.s(8));
     }
 
+    let foot = p.cut_bottom(ui.s(44));
+    footer(ui, acts, g, foot);
+    let shown = visible(g);
+    let n = shown.len();
+    let fresh = set.folders.is_empty();
+    if n == 0 && !g.typing() && (fresh || !g.scanning && g.scanned.is_some()) {
+        start_here(ui, acts, p, fresh, g.scanning);
+        return;
+    }
+
     // Busca.
     let fb = p.cut_top(ui.s(34));
     ui.g.round_border(fb, ui.s(5), t.panel, if focused { t.accent } else { t.border }, 1);
@@ -744,8 +772,6 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
         g.f.set("");
     }
     let before = g.f.text().to_owned();
-    let shown = visible(g);
-    let n = shown.len();
     let mut moved = false;
     if focused && n > 0 {
         let was = g.sel.min(n - 1);
@@ -787,7 +813,6 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
     }
     ui.g.rect(Rect::new(p.x, hd.bottom() - 1, p.w, 1), t.border);
 
-    let foot = p.cut_bottom(ui.s(44));
     let rh = ui.s(38);
     g.sel = g.sel.min(n.saturating_sub(1));
     let content = n as i32 * rh;
@@ -797,21 +822,19 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
     let off = ui.scroll(&mut g.sc, p, content);
     ui.g.push_clip(p);
     if n == 0 {
-        let msg = if g.scanning || g.scanned.is_none() {
-            "Procurando…"
-        } else if g.typing() {
-            "Nenhum projeto com esse nome"
-        } else {
-            "Nenhum projeto por aqui ainda. Abra uma pasta ou clone do GitHub para começar"
-        };
+        let msg = if g.scanning || g.scanned.is_none() { "Procurando…" } else { "Nenhum projeto com esse nome" };
         let st = ui.st(t.muted);
         ui.text_in(Rect { h: ui.s(80).min(p.h), ..p }, msg, st, Align::Center);
     }
     let now = git::now();
     let open_now = spaces.get(*cur).map(|s| s.path.clone());
+    let mut unread = VecDeque::new();
     for (k, &i) in shown.iter().enumerate().skip((off / rh) as usize).take((p.h / rh) as usize + 2) {
         let b = Rect::new(p.x, p.y + k as i32 * rh - off, p.w, rh);
         let e = &g.rows[i];
+        if e.sort == Sort::Copy && e.st.is_none() && e.fail.is_none() {
+            unread.push_back(e.path.clone());
+        }
         let over = ui.over(b) && p.contains(ui.inp.mx, ui.inp.my);
         let sel = g.sel == k;
         if over {
@@ -851,8 +874,48 @@ pub fn draw(a: &mut App, r: Rect, focused: bool) {
     }
     ui.g.pop_clip();
     ui.scrollbar(0x0062_0001, &mut g.sc, p, content);
+    // Cópias que só a busca trouxe para a tela ainda não foram lidas.
+    if g.left == 0 && !unread.is_empty() {
+        acts.add(move |a| a.garage_load(unread));
+    }
+}
 
-    // Rodapé: o que fica escondido para não poluir.
+/// Primeira vez, ou nenhuma pasta com Git: mostra por onde começar.
+fn start_here(ui: &mut Ui, acts: &mut crate::pop::Acts, r: Rect, fresh: bool, looking: bool) {
+    let t = ui.t.clone();
+    if looking {
+        ui.spinner(r.centered(ui.s(24), ui.s(24)), t.muted);
+        return;
+    }
+    let (title, body) = if fresh {
+        ("Onde ficam os seus projetos?", "Escolha a pasta que guarda todos eles. Cada um aparece aqui com o que mudou e o que há de novo no GitHub.")
+    } else {
+        ("Nenhum projeto com Git por aqui", "Escolha outra pasta, ou use os botões ali em cima para trazer um do GitHub ou criar do zero.")
+    };
+    let w = r.w.min(ui.s(440));
+    let st = ui.st(t.muted);
+    let lines = ui.wrap(body, st, w);
+    let h = ui.s(32 + 12 + 28 + 6 + 18 + 34) + lines.len() as i32 * ui.s(21);
+    let mut c = r.centered(w, h);
+    c.y -= ui.s(24);
+    ui.icon(c.cut_top(ui.s(32)), icon::I_FOLDER_SEARCH, 30, t.faint);
+    c.cut_top(ui.s(12));
+    let big = Style { size: 18.0, ..ui.bold(t.text) };
+    ui.text_in(c.cut_top(ui.s(28)), title, big, Align::Center);
+    c.cut_top(ui.s(6));
+    for l in &lines {
+        ui.text_in(c.cut_top(ui.s(21)), l, st, Align::Center);
+    }
+    c.cut_top(ui.s(18));
+    let label = "Escolher a pasta";
+    let w = ui.button_w(label, true, 14.0) + ui.s(16);
+    if ui.button(c.cut_top(ui.s(34)).centered(w, ui.s(34)), label, Some(icon::I_FOLDER_OPEN), Look::Primary, true) {
+        acts.add(add_folder);
+    }
+}
+
+/// Rodapé: o que fica escondido para não poluir.
+fn footer(ui: &mut Ui, acts: &mut crate::pop::Acts, g: &mut Garage, foot: Rect) {
     let of = |s: Sort| g.rows.iter().filter(|e| e.sort == s).count();
     let (nc, np) = (of(Sort::Copy), of(Sort::Plain));
     let mut f = foot.inset(0, ui.s(8));

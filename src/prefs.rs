@@ -8,7 +8,6 @@ use crate::settings::Mode;
 use crate::sys;
 use crate::term;
 use crate::ui::{Align, Cursor, Look, Scroll, Style, Ui};
-use crate::win;
 
 #[derive(Default)]
 pub struct Prefs {
@@ -224,16 +223,7 @@ pub fn draw(a: &mut App, r: Rect, _focused: bool) {
     l.head(ui, "Projetos");
     let c = l.row(ui, "Pastas onde ficam os projetos", "A Garagem mostra tudo o que está dentro delas", 160);
     if ui.button(c, "Adicionar pasta", Some(icon::I_PLUS), Look::Soft, true) {
-        acts.add(|a| {
-            if let Some(p) = sys::pick_folder(win::hwnd(), "Pasta onde ficam os projetos", None) {
-                let p = crate::space::clean(&p);
-                if !a.set.folders.contains(&p) {
-                    a.set.folders.push(p);
-                    a.set.save();
-                    crate::garage::rescan(a);
-                }
-            }
-        });
+        acts.add(crate::garage::add_folder);
     }
     for (i, f) in set.folders.iter().enumerate() {
         let c = l.row(ui, &f.display().to_string(), "", 30);
