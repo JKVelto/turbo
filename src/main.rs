@@ -1,0 +1,95 @@
+//! Turbo: projetos, Git, terminal e editor num programa só, leve e sem navegador por dentro.
+
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod app;
+mod cmd;
+mod deck;
+mod diffview;
+mod editor;
+mod font;
+mod garage;
+mod geom;
+mod gfx;
+mod git;
+mod github;
+mod icon;
+mod pop;
+mod prefs;
+mod roteiro;
+mod search;
+mod settings;
+mod side;
+mod space;
+mod syntax;
+mod sys;
+mod term;
+mod text;
+mod theme;
+mod tree;
+mod ui;
+mod watch;
+mod win;
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    note_crashes();
+    sys::allow_ctrl_c();
+    if args.first().is_some_and(|a| a == "--roteiro") {
+        let code = {
+            let _com = sys::Com::new();
+            roteiro::run(args.get(1).map_or("", String::as_str))
+        };
+        std::process::exit(code);
+    }
+    let here = std::env::current_dir().unwrap_or_default();
+    let paths: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).map(|a| here.join(a.trim_matches('"')).display().to_string()).collect();
+    // Já tem um Turbo aberto: ele recebe a pasta e vem para a frente.
+    if std::env::var_os("TURBO_DADOS").is_none() && win::hand_over(paths.first().map_or("", String::as_str)) {
+        return;
+    }
+    let _com = sys::Com::new();
+    let place = settings::Memory::load().window;
+    let start = || -> windows::core::Result<()> {
+        let (hwnd, w, h, scale) = win::create(place)?;
+        let ui = ui::Ui::new(w, h, scale, true)?;
+        let mut a = app::App::new(ui, scale, false);
+        win::set_canvas(a.ui.g.canvas(), w, h);
+        a.start(&paths);
+        win::run(a, hwnd, place.is_some_and(|p| p.4));
+        Ok(())
+    };
+    if let Err(e) = start() {
+        sys::alert(&format!("O Turbo não conseguiu abrir a janela.\n\n{e}"));
+    }
+}
+
+/// Anota em erro.log onde o programa tropeçou. Só o lugar no código e a mensagem, nada do que está aberto.
+fn note_crashes() {
+    std::panic::set_hook(Box::new(|i| {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) > 20 {
+            return;
+        }
+        let what = i.payload().downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| i.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+        let at = i.location().map_or(String::new(), |l| format!("{}:{}", l.file(), l.line()));
+        let (y, m, d, h, min) = git::date_time(git::now());
+        let line = format!("{d:02}/{m:02}/{y} {h:02}:{min:02}  versão {}  {at}  {what}\n", env!("CARGO_PKG_VERSION"));
+        eprint!("{line}");
+        let f = sys::data_dir().join("erro.log");
+        let old = std::fs::metadata(&f).is_ok_and(|m| m.len() > 200_000);
+        let _ = std::fs::create_dir_all(sys::data_dir());
+        let mut o = std::fs::OpenOptions::new();
+        if old {
+            o.write(true).truncate(true);
+        } else {
+            o.append(true);
+        }
+        if let Ok(mut o) = o.create(true).open(&f) {
+            use std::io::Write;
+            let _ = o.write_all(line.as_bytes());
+        }
+    }));
+}

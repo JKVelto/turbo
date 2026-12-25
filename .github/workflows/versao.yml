@@ -1,0 +1,34 @@
+# Marcou uma versão (git tag v1.2.3 e push): compila aqui e publica o Turbo.exe na página de versões.
+name: Versão
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  versao:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: A marca bate com a versão do programa?
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Conferência do arquivo
+        run: cd target/release && sha256sum Turbo.exe | tee Turbo.exe.sha256
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notas="notas/$GITHUB_REF_NAME.md"
+          if [ -f "$notas" ]; then set -- --notes-file "$notas"; else set -- --generate-notes; fi
+          gh release create "$GITHUB_REF_NAME" --title "Turbo ${GITHUB_REF_NAME#v}" "$@" \
+            target/release/Turbo.exe target/release/Turbo.exe.sha256

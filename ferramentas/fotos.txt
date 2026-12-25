@@ -1,0 +1,48 @@
+# Tira as fotos do README, a partir da pasta do Turbo:
+#   node ferramentas/demo.js D:/turbo-demo
+#   subst P: D:\turbo-demo\Projetos
+#   Turbo.exe --roteiro ferramentas/fotos.txt
+tamanho 1280 800
+tema escuro
+
+# Projeto aberto: git, editor e terminal
+abrir P:\loja-virtual
+ate "Mudanças (6)" 8000
+tecla Ctrl+P
+digitar carrinho
+assentar
+tecla Enter
+ate "carrinho.ts"
+tecla Ctrl+'
+ate-terminal "P:\loja-virtual>"
+digitar git log --oneline --graph --no-decorate -7
+tecla Enter
+ate-terminal "Busca ignora acentos"
+esperar 400
+sair-mouse
+assentar
+foto docs/projeto.png
+
+# Mudanças lado a lado, no tema claro
+tecla Ctrl+J
+clicar "frete.ts"
+assentar
+sair-mouse
+tema claro
+foto docs/mudancas.png
+
+# Histórico
+clicar "Histórico"
+ate "Começo do projeto" 5000
+clicar "Junta a busca de produtos"
+assentar
+sair-mouse
+foto docs/historico.png
+
+# Garagem
+tema escuro
+tecla Ctrl+Shift+H
+ate "7 projetos" 8000
+assentar
+sair-mouse
+foto docs/garagem.png

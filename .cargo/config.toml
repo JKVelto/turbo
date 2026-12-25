@@ -1,0 +1,3 @@
+# Um arquivo só, sem depender de nada instalado: a biblioteca da Microsoft vai dentro do programa.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
