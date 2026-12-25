@@ -332,6 +332,12 @@ impl Term {
                         let mut c = lock(&sh.core);
                         let Core { grid, parser } = &mut *c;
                         parser.advance(grid, &buf[..n]);
+                        // Limpar uma tela já vazia empurra uma linha em branco para cima, e aí apareceria
+                        // uma barra de rolagem sem nada para rolar.
+                        let g = grid.grid_mut();
+                        if g.history_size() == 1 && g[Line(-1)].is_clear() {
+                            g.clear_history();
+                        }
                     }
                     let evs = std::mem::take(&mut *lock(&events));
                     for e in evs {
@@ -1372,25 +1378,13 @@ mod tests {
         let t = Theme::new(true);
         let sh = Shell { name: "cmd".into(), cmd: "cmd.exe /q".into() };
         let mut term = Term::new(1, &sh, &std::env::temp_dir(), 100, 30, &t).expect("abriu");
-        let wait = |term: &Term, s: &str| {
-            let end = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < end {
-                if term.screen().contains(s) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            false
-        };
         term.write("echo tur^bo & echo %TERM_PROGRAM%-%COLORTERM%\r");
-        assert!(wait(&term, "Turbo-truecolor"), "tela: {}", term.screen());
+        assert!(until(|| term.screen().contains("Turbo-truecolor")), "tela: {}", term.screen());
         assert!(term.screen().contains("turbo"));
+        assert_eq!(lock(&term.shared.core).grid.grid().history_size(), 0, "nada para rolar ainda");
         term.resize(60, 20);
         term.write("exit 3\r");
-        let end = Instant::now() + Duration::from_secs(15);
-        while term.exited().is_none() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        until(|| term.exited().is_some());
         assert_eq!(term.exited(), Some(3));
     }
 
@@ -1401,13 +1395,26 @@ mod tests {
         c.grid.bounds_to_string(Point::new(a, Column(0)), Point::new(b, l))
     }
 
+    /// Espera acontecer, por até 15 segundos.
+    fn until(ok: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ok() {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     /// Espera o terminal parar de escrever.
     fn settle(term: &Term) {
-        let mut last = u32::MAX;
-        for _ in 0..100 {
-            std::thread::sleep(Duration::from_millis(100));
+        let (mut last, mut calm) = (u32::MAX, 0);
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(60));
             let n = term.shared.beat.load(Ordering::Acquire);
-            if n == last {
+            calm = if n == last { calm + 1 } else { 0 };
+            if calm == 2 {
                 return;
             }
             last = n;
@@ -1422,12 +1429,19 @@ mod tests {
         let mut term = Term::new(1, &sh, &std::env::temp_dir(), 100, 30, &t).expect("abriu");
         settle(&term);
         let check = |term: &Term, upto: usize, what: &str| {
-            settle(term);
-            let s = everything(term);
-            let got: Vec<&str> = s.lines().filter(|l| l.starts_with("linha ")).map(|l| &l[6..8]).collect();
             let want: Vec<String> = (1..=upto).map(|i| format!("{i:02}")).collect();
-            assert_eq!(got, want, "{what}\n{s}");
-            assert_eq!(s.matches("fim").count(), upto + s.matches("fim)").count(), "{what}: linha cortada\n{s}");
+            // Computador ocupado pode parar no meio da escrita: só é defeito se continuar errado.
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                settle(term);
+                let s = everything(term);
+                let got: Vec<&str> = s.lines().filter(|l| l.starts_with("linha ")).map(|l| &l[6..8]).collect();
+                let whole = s.matches("fim").count() == upto + s.matches("fim)").count();
+                if got == want && whole {
+                    break;
+                }
+                assert!(Instant::now() < end, "{what}: ficou {got:?}, linhas inteiras: {whole}\n{s}");
+            }
         };
         let print = |term: &Term, a: usize, b: usize| {
             let text = "abcdefghij ".repeat(6);
@@ -1464,14 +1478,13 @@ mod tests {
         std::fs::write(dir.join("fecha.txt"), "\x1b[?1049l").unwrap();
         for (c, r) in [(60, 40), (140, 25), (100, 30)] {
             term.write(format!("type {}\r", dir.join("abre.txt").display()));
-            settle(&term);
-            assert!(term.full_screen() && term.screen().contains("programa de tela cheia"), "{}", term.screen());
+            let on = |t: &Term| t.full_screen() && t.screen().contains("programa de tela cheia");
+            assert!(until(|| on(&term)), "{}", term.screen());
             term.resize(c, r);
             settle(&term);
-            assert!(term.screen().contains("programa de tela cheia"), "em {c} x {r}: {}", term.screen());
+            assert!(until(|| on(&term)), "em {c} x {r}: {}", term.screen());
             term.write(format!("type {}\r", dir.join("fecha.txt").display()));
-            settle(&term);
-            assert!(!term.full_screen());
+            assert!(until(|| !term.full_screen()));
             check(&term, 60, &format!("depois da tela cheia em {c} x {r}"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
