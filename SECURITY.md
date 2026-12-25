@@ -8,6 +8,7 @@ Só a versão mais nova recebe conserto. Quem deixa a atualização automática 
 
 - Abrir, olhar ou listar uma pasta faz rodar um programa que veio com ela, ou procura outro computador da rede por causa de algo escrito nela.
 - Um nome de arquivo, um texto no terminal ou o conteúdo de um projeto roda alguma coisa sem um clique que diga isso.
+- Ao mostrar o que vai rodar ou o que mudou, o Turbo esconde, corta ou inverte uma parte.
 - A atualização automática instala algo que não é o `Turbo.exe` publicado neste repositório.
 - O programa perde texto da pessoa: salvo, não salvo ou guardado no Git.
 

@@ -293,7 +293,12 @@ impl Fonts {
         let mut wide: Vec<u16> = Vec::with_capacity(text.len());
         let mut byte_of: Vec<u32> = Vec::with_capacity(text.len());
         for (b, ch) in text.char_indices() {
-            let ch = if ch.is_control() { ' ' } else { ch };
+            let ch = match ch {
+                // Inverte a ordem das letras: "foto[sinal]gpj.exe" apareceria como "fotoexe.jpg".
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
+                c if c.is_control() => ' ',
+                c => c,
+            };
             let mut buf = [0u16; 2];
             for u in ch.encode_utf16(&mut buf) {
                 wide.push(*u);

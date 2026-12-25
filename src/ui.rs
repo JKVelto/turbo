@@ -7,6 +7,7 @@ use crate::icon::{self, Icon};
 use crate::sys;
 use crate::text::{Text, pos};
 use crate::theme::Theme;
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -420,6 +421,17 @@ impl Ui {
         let short = format!("…{}", s.get(cut..).unwrap_or(""));
         self.text_in(r, &short, st, Align::Left)
     }
+    /// Quebra em linhas que cabem em `max` pixels. O que passar de `most` linhas termina em reticências.
+    pub fn wrap_most(&mut self, s: &str, st: Style, max: i32, most: usize) -> Vec<String> {
+        let mut out = self.wrap(s, st, max);
+        if out.len() > most {
+            out.truncate(most);
+            if let Some(l) = out.last_mut() {
+                l.push_str(" …");
+            }
+        }
+        out
+    }
     /// Quebra em linhas que cabem em `max` pixels.
     pub fn wrap(&mut self, s: &str, st: Style, max: i32) -> Vec<String> {
         let mut out = Vec::new();
@@ -433,10 +445,60 @@ impl Ui {
                 } else {
                     line = cand;
                 }
+                // Sozinha já não cabe (nome de ramo, caminho): continua embaixo, em vez de perder o fim.
+                while let Some(cut) = self.overflow(&line, st, max) {
+                    let rest = line.split_off(cut);
+                    out.push(std::mem::replace(&mut line, rest));
+                }
             }
             out.push(line);
         }
         out
+    }
+    /// Onde cortar para o começo caber em `max`. `None`: cabe tudo, ou não há onde cortar.
+    fn overflow(&mut self, s: &str, st: Style, max: i32) -> Option<usize> {
+        let sh = self.shape(s, st);
+        if sh.width <= max as f32 {
+            return None;
+        }
+        let first = s.chars().next()?.len_utf8();
+        let cut = sh.stops.iter().rev().find(|p| p.1 <= max as f32).map_or(first, |p| (p.0 as usize).max(first));
+        (cut < s.len()).then_some(cut)
+    }
+
+    // ---- texto técnico, só para ler ----
+
+    /// Altura que o texto pede nesta largura.
+    pub fn raw_h(&mut self, d: &mut Raw, w: i32) -> i32 {
+        let (cw, lh, _) = self.raw_cell();
+        let cols = (w / cw).max(8) as usize;
+        if d.cols != cols {
+            d.cols = cols;
+            d.rows = wrap_rows(&d.t, cols);
+        }
+        (d.rows.len() as i32).saturating_mul(lh)
+    }
+    fn raw_cell(&self) -> (i32, i32, i32) {
+        let lh = self.s(18);
+        let (asc, desc, col) = self.g.fonts.mono_metrics(Raw::SIZE * self.k);
+        (col.round().max(1.0) as i32, lh, ((lh as f32 - asc - desc) / 2.0 + asc).round() as i32)
+    }
+    pub fn raw(&mut self, id: u64, r: Rect, d: &mut Raw) {
+        let full = self.raw_h(d, r.w);
+        let (cw, lh, base) = self.raw_cell();
+        let off = self.scroll(&mut d.sc, r, full);
+        let (px, c) = (Raw::SIZE * self.k, self.t.muted);
+        self.g.push_clip(r);
+        let first = (off / lh) as usize;
+        for i in first..(first + (r.h / lh).max(0) as usize + 2).min(d.rows.len()) {
+            let (l, a, b) = d.rows[i];
+            let row = Rect::new(r.x, r.y + i as i32 * lh - off, r.w, lh);
+            let line = flat(&d.t.lines[l][a..b]);
+            self.note(row, &line);
+            self.g.mono(row.x, row.y + base, cw, px, &line, c, false, false);
+        }
+        self.g.pop_clip();
+        self.scrollbar(id, &mut d.sc, Rect { w: r.w + self.s(8), ..r }, full);
     }
 
     // ---- ícones ----
@@ -807,7 +869,7 @@ impl Ui {
         let cw = col.round().max(1.0) as i32;
         let lh = (px * 1.5).round() as i32;
         let base = ((lh as f32 - asc - desc) / 2.0 + asc).round() as i32;
-        let cols = ((r.w / cw) as usize).max(8);
+        let cols = (r.w / cw).max(8) as usize;
         let mut follow = false;
         if focused {
             if !self.inp.text.is_empty() {
@@ -910,7 +972,8 @@ impl Ui {
                     self.g.rect(Rect::new(r.x + p * cw, top, ((q - p) * cw).max(cw / 2), lh), self.t.selection);
                 }
             }
-            self.g.mono(r.x, top + base, cw, px, &line[x..y], self.t.text, false, false);
+            self.note(Rect::new(r.x, top, r.w, lh), &line[x..y]);
+            self.g.mono(r.x, top + base, cw, px, &flat(&line[x..y]), self.t.text, false, false);
         }
         if focused {
             let i = row_of(&rows, t.cur);
@@ -969,6 +1032,40 @@ impl Ui {
 fn cells(s: &str) -> usize {
     s.chars().fold(0, |n, c| n + crate::text::char_cells(c, n, 4))
 }
+/// O mesmo texto com espaços no lugar de cada tabulação.
+fn flat(s: &str) -> Cow<'_, str> {
+    if !s.contains('\t') {
+        return s.into();
+    }
+    let (mut out, mut n) = (String::with_capacity(s.len() + 16), 0);
+    for c in s.chars() {
+        let w = crate::text::char_cells(c, n, 4);
+        n += w;
+        if c == '\t' { out.extend(std::iter::repeat_n(' ', w)) } else { out.push(c) }
+    }
+    out.into()
+}
+
+/// Texto em que a pessoa se baseia para deixar algo rodar. Sai inteiro, em colunas e na ordem em que foi escrito: palavra
+/// comprida continua embaixo e letra invisível aparece. A quebra fica guardada, então um texto enorme não pesa.
+#[derive(Default)]
+pub struct Raw {
+    t: Text,
+    rows: Vec<(usize, usize, usize)>,
+    cols: usize,
+    sc: Scroll,
+}
+
+impl Raw {
+    const SIZE: f32 = 12.0;
+
+    pub fn new(s: &str) -> Self {
+        Self { t: Text::new(s), ..Self::default() }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.t.is_blank()
+    }
+}
 
 /// Linhas da tela: (linha do texto, começo, fim).
 fn wrap_rows(t: &Text, cols: usize) -> Vec<(usize, usize, usize)> {
@@ -1016,6 +1113,14 @@ pub fn clock_ms() -> u128 {
     START.get_or_init(Instant::now).elapsed().as_millis()
 }
 
+/// Para um campo de uma linha só. Ninguém procura por mais do que isto, e um texto enorme colado por engano pesaria em cada
+/// tecla.
+fn one_line(s: &str) -> String {
+    const MOST: usize = 4000;
+    let s: String = s.trim_end_matches(['\r', '\n']).chars().take(MOST).collect();
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 #[derive(Default)]
 pub struct Field {
     pub t: Text,
@@ -1029,7 +1134,7 @@ impl Field {
         f
     }
     pub fn set(&mut self, s: &str) {
-        self.t.load(&s.replace(['\r', '\n'], " "));
+        self.t.load(&one_line(s));
         let end = self.t.end();
         self.t.set(end, false);
         self.off = 0.0;
@@ -1140,7 +1245,7 @@ pub fn cut(t: &mut Text) -> bool {
 pub fn paste(t: &mut Text, single: bool) {
     if let Some(s) = sys::clipboard_get() {
         if single {
-            t.insert(&s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " "));
+            t.insert(&one_line(&s));
         } else {
             t.insert(&s);
         }
@@ -1150,6 +1255,43 @@ pub fn paste(t: &mut Text, single: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quebra_nao_perde_o_fim_de_uma_palavra_comprida() {
+        let mut ui = Ui::new(600, 300, 1.0, true).unwrap();
+        let st = ui.st(0);
+        let branch = format!("funcionalidade/{};calc.exe", "a".repeat(300));
+        for s in [branch.as_str(), &format!("Apagar o ramo {branch}?"), "uma frase comum que passa de uma linha só, com `acentuação`", "", "ação"] {
+            let v = ui.wrap(s, st, 200);
+            assert_eq!(v.concat().replace(' ', ""), s.replace(' ', ""), "não some nada");
+            assert!(v.iter().all(|l| ui.width(l, st) <= 200), "{v:?}");
+        }
+        assert_eq!(ui.wrap("largura menor que uma letra", st, 1).concat(), "larguramenorqueumaletra");
+        let v = ui.wrap_most(&branch, st, 200, 2);
+        assert!(v.len() == 2 && v[1].ends_with(" …"));
+    }
+
+    #[test]
+    fn texto_tecnico_sai_inteiro() {
+        let mut ui = Ui::new(600, 300, 1.0, true).unwrap();
+        let s = format!("git status\necho {};calc.exe\n\tfoto\u{202e}gpj.exe", "a".repeat(300));
+        let mut d = Raw::new(&s);
+        let high = ui.raw_h(&mut d, 300);
+        assert!(d.rows.len() > 8 && high == d.rows.len() as i32 * 18);
+        let back: Vec<String> = (0..3).map(|n| d.rows.iter().filter(|r| r.0 == n).map(|&(l, a, b)| &d.t.lines[l][a..b]).collect()).collect();
+        assert_eq!(back.join("\n"), s);
+        assert_eq!(cells("foto\u{202e}gpj.exe"), 12, "o sinal que inverte ocupa a coluna dele");
+        assert_eq!(flat("a\tb\t"), "a   b   ");
+        assert!(matches!(flat("sem tabulação"), Cow::Borrowed(_)));
+        assert!(Raw::new(" \n ").is_empty());
+    }
+
+    #[test]
+    fn campo_de_uma_linha_nao_engole_um_texto_enorme() {
+        assert_eq!(one_line("um\r\ndois\ntrês\r\n\r\n"), "um dois três");
+        let f = Field::new(&"ação ".repeat(100_000));
+        assert_eq!(f.text().chars().count(), 4000);
+    }
 
     #[test]
     fn mensagem_quebra_em_palavras() {

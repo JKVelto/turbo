@@ -1,25 +1,24 @@
 //! Versão nova do próprio Turbo.
 //!
-//! Uma vez por dia ele olha a página de versões do projeto no GitHub. Se saiu uma mais nova, baixa, confere o tamanho e o
-//! resumo SHA-256 que o GitHub publica junto, experimenta se ela abre neste computador e só então a deixa no lugar da
-//! atual. Quem está aberto continua rodando com tudo dentro; a nova vale na próxima vez que abrir. Nada é enviado: é
-//! uma leitura comum da página, sem nenhum dado da pessoa. Dá para desligar nos Ajustes.
+//! Uma vez por dia ele olha a página de versões do projeto no GitHub. Se saiu uma mais nova, baixa, confere o resumo
+//! SHA-256 publicado junto, experimenta se ela abre neste computador e só então a deixa no lugar da atual. Quem está
+//! aberto continua rodando com tudo dentro; a nova vale na próxima vez que abrir. Nada é enviado: é uma leitura comum da
+//! página, sem nenhum dado da pessoa. Dá para desligar nos Ajustes.
 
 use crate::app::App;
 use crate::git;
 use crate::icon;
 use crate::pop::{Toast, Tone};
 use crate::sys;
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const NOW: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
-const DAY: i64 = 24 * 3600;
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum State {
@@ -34,8 +33,6 @@ pub enum State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Release {
     version: String,
-    url: String,
-    size: u64,
     sum: String,
 }
 
@@ -50,26 +47,26 @@ fn newer(a: &str, b: &str) -> bool {
     number(a).zip(number(b)).is_some_and(|(a, b)| a > b)
 }
 
-/// Lê a resposta do GitHub. Só aceita o que tem a cara exata de uma versão deste projeto.
-fn read(v: &Value) -> Option<Release> {
-    if v["draft"].as_bool() != Some(false) || v["prerelease"].as_bool() != Some(false) {
-        return None;
-    }
-    let version = v["tag_name"].as_str()?.strip_prefix('v')?.to_owned();
-    number(&version)?;
-    let a = v["assets"].as_array()?.iter().find(|a| a["name"] == "Turbo.exe")?;
-    let url = a["browser_download_url"].as_str()?.to_owned();
-    let size = a["size"].as_u64().filter(|n| (500_000..200_000_000).contains(n))?;
-    let sum = a["digest"].as_str()?.strip_prefix("sha256:")?.to_lowercase();
-    let good = url == format!("{REPO}/releases/download/v{version}/Turbo.exe") && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit());
-    good.then_some(Release { version, url, size, sum })
+/// A versão que está no endereço da página dela. Só aceita a cara exata de uma versão deste projeto.
+fn version_in(page: &str) -> Option<&str> {
+    page.strip_prefix(REPO)?.strip_prefix("/releases/tag/v").filter(|v| number(v).is_some())
+}
+
+/// O resumo que está no arquivo publicado ao lado do programa: 64 letras e números, dois espaços e "Turbo.exe".
+fn sum_in(text: &str) -> Option<String> {
+    let (sum, name) = text.trim_end().split_once("  ")?;
+    (name == "Turbo.exe" && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sum.to_lowercase())
+}
+
+fn file_url(version: &str, name: &str) -> String {
+    format!("{REPO}/releases/download/v{version}/{name}")
 }
 
 /// O `curl` do Windows, só com conexão protegida e sem os ajustes que houver no computador.
 fn curl(more: &[&str], url: &str) -> Result<Vec<u8>, String> {
     let o = sys::command(sys::system("curl.exe"))
         .args(["-q", "--silent", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--connect-timeout", "20"])
-        .args(["--user-agent", "Turbo"])
+        .args(["--max-redirs", "5", "--user-agent", "Turbo"])
         .args(more)
         .args(["--url", url])
         .stdin(Stdio::null())
@@ -85,11 +82,18 @@ fn curl(more: &[&str], url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn newest() -> Result<Option<Release>, String> {
-    let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases/latest";
-    let b = curl(&["--max-time", "30", "--max-filesize", "4000000", "--header", "Accept: application/vnd.github+json"], &api)?;
-    let v: Value = serde_json::from_slice(&b).map_err(|_| "O GitHub respondeu de um jeito que eu não esperava")?;
-    let r = read(&v).ok_or("Não reconheci a versão que está no GitHub, então não mexi em nada")?;
-    Ok(newer(&r.version, NOW).then_some(r))
+    const ODD: &str = "Não reconheci a versão que está no GitHub, então não mexi em nada";
+    // O endereço "a mais nova" leva à página dela, e o número está no fim. Perguntar assim não gasta a cota por hora que o
+    // GitHub dá a cada ligação de internet: outro programa do computador pode já ter gastado tudo.
+    let page = curl(&["--max-time", "30", "--head", "--output", "NUL", "--write-out", "%{url_effective}"], &format!("{REPO}/releases/latest"))?;
+    let page = String::from_utf8_lossy(&page);
+    let version = version_in(&page).ok_or(ODD)?;
+    if !newer(version, NOW) {
+        return Ok(None);
+    }
+    let text = curl(&["--max-time", "30", "--max-filesize", "1000"], &file_url(version, "Turbo.exe.sha256"))?;
+    let sum = sum_in(&String::from_utf8_lossy(&text)).ok_or(ODD)?;
+    Ok(Some(Release { version: version.to_owned(), sum }))
 }
 
 /// Arquivo ao lado do programa: "Turbo.exe" -> "Turbo.novo.exe".
@@ -107,9 +111,8 @@ fn install(r: &Release) -> Result<(), String> {
         return Err("Não posso gravar na pasta onde o Turbo está. Baixe a versão nova pela página".into());
     }
     let out = (|| {
-        let limit = r.size.to_string();
-        curl(&["--max-time", "600", "--max-filesize", &limit, "--output", &new.to_string_lossy()], &r.url)?;
-        check(&new, r)?;
+        curl(&["--max-time", "600", "--max-filesize", "200000000", "--output", &new.to_string_lossy()], &file_url(&r.version, "Turbo.exe"))?;
+        check(&new, &r.sum)?;
         try_out(&new, &r.version)?;
         swap(&exe, &new)
     })();
@@ -117,11 +120,10 @@ fn install(r: &Release) -> Result<(), String> {
     out
 }
 
-/// O arquivo é, byte por byte, o que o GitHub diz que é?
-fn check(file: &Path, r: &Release) -> Result<(), String> {
+/// O arquivo é, byte por byte, o que foi publicado?
+fn check(file: &Path, sum: &str) -> Result<(), String> {
     let b = std::fs::read(file).map_err(|e| format!("Não consegui ler a versão baixada: {e}"))?;
-    let sum = sys::sha256(&b).map(|h| sys::hex(&h));
-    if b.len() as u64 != r.size || sum.as_deref() != Some(r.sum.as_str()) {
+    if sys::sha256(&b).map(|h| sys::hex(&h)).as_deref() != Some(sum) {
         return Err("O arquivo baixado não é igual ao publicado, então joguei fora".into());
     }
     Ok(())
@@ -144,21 +146,21 @@ fn try_out(file: &Path, version: &str) -> Result<(), String> {
     if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == version { Ok(()) } else { Err(NO.into()) }
 }
 
-/// Preso enquanto o programa troca de lugar.
-static SWAP: Mutex<()> = Mutex::new(());
+/// Preso enquanto o programa troca de lugar. `true`: o Turbo está fechando e nenhuma troca começa mais.
+static SWAP: Mutex<bool> = Mutex::new(false);
 
 /// O Turbo vai fechar: espera a troca que estiver no meio e não deixa começar outra. Sem isto, fechar no instante errado
-/// deixaria a pasta sem o programa.
-pub fn freeze() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if !DONE.swap(true, Ordering::AcqRel) {
-        std::mem::forget(SWAP.lock().unwrap_or_else(PoisonError::into_inner));
-    }
+/// deixaria a pasta sem o programa. Se no fim ele continuar aberto, `false` libera de novo.
+pub fn freeze(on: bool) {
+    *SWAP.lock().unwrap_or_else(PoisonError::into_inner) = on;
 }
 
 /// O Windows não deixa apagar um programa aberto, mas deixa mudar o nome dele.
 fn swap(exe: &Path, new: &Path) -> Result<(), String> {
-    let _busy = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
+    let closing = SWAP.lock().unwrap_or_else(PoisonError::into_inner);
+    if *closing {
+        return Err("O Turbo está fechando, então a troca fica para a próxima vez".into());
+    }
     let old = beside(exe, &format!("antigo-{}-{}", std::process::id(), git::now()));
     let say = |e: std::io::Error| format!("Não consegui trocar o programa: {e}");
     std::fs::rename(exe, &old).map_err(say)?;
@@ -228,8 +230,15 @@ impl App {
             match r {
                 Ok(Some(r)) => a.fetch_update(r, asked),
                 Ok(None) if asked => a.good(format!("Você já está na versão mais nova do Turbo, a {NOW}")),
-                Err(e) if asked => a.no_update(e),
-                _ => {}
+                Ok(None) => {}
+                Err(e) => {
+                    // Sem resposta não conta como o dia visto: tenta de novo daqui a uma hora.
+                    a.mem.looked = git::now() - DAY + HOUR;
+                    a.remember();
+                    if asked {
+                        a.no_update(e);
+                    }
+                }
             }
         });
     }
@@ -295,7 +304,6 @@ pub fn chip(s: &State) -> Option<(crate::icon::Icon, String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn qual_e_mais_nova() {
@@ -306,33 +314,33 @@ mod tests {
         }
     }
 
-    fn page(version: &str) -> Value {
-        json!({
-            "tag_name": format!("v{version}"), "draft": false, "prerelease": false,
-            "assets": [
-                { "name": "Turbo.exe.sha256", "size": 76 },
-                { "name": "Turbo.exe", "size": 6_588_416, "digest": format!("sha256:{}", "ab".repeat(32)), "browser_download_url": format!("{REPO}/releases/download/v{version}/Turbo.exe") },
-            ],
-        })
-    }
-
     #[test]
     fn so_aceita_a_versao_deste_projeto() {
-        let r = read(&page("1.2.3")).unwrap();
-        assert_eq!((r.version.as_str(), r.size, r.sum.len()), ("1.2.3", 6_588_416, 64));
-        let broken = |f: fn(&mut Value)| {
-            let mut v = page("1.2.3");
-            f(&mut v);
-            read(&v)
-        };
-        assert!(broken(|v| v["draft"] = json!(true)).is_none());
-        assert!(broken(|v| v["prerelease"] = json!(true)).is_none());
-        assert!(broken(|v| v["tag_name"] = json!("v1.2.4")).is_none(), "o endereço é de outra versão");
-        assert!(broken(|v| v["assets"][1]["browser_download_url"] = json!("https://exemplo.com/Turbo.exe")).is_none());
-        assert!(broken(|v| v["assets"][1]["digest"] = Value::Null).is_none(), "sem o resumo não dá para conferir");
-        assert!(broken(|v| v["assets"][1]["digest"] = json!("sha256:zz")).is_none());
-        assert!(broken(|v| v["assets"][1]["size"] = json!(12)).is_none());
-        assert!(read(&Value::Null).is_none());
+        let page = |v: &str| format!("{REPO}/releases/tag/v{v}");
+        assert_eq!(version_in(&page("1.2.3")), Some("1.2.3"));
+        let elsewhere = [
+            "https://exemplo.com/JKVelto/turbo/releases/tag/v1.2.3".to_owned(),
+            page("1.2.3").replace("https:", "http:"),
+            page("1.2.3").replace("/releases", "-2/releases"),
+        ];
+        for bad in
+            [page("1.2"), page("1.2.3-beta"), page("1.2.3/x"), page("1.2.3?a=b"), page(""), format!("{REPO}/releases"), String::new()].iter().chain(&elsewhere)
+        {
+            assert_eq!(version_in(bad), None, "{bad}");
+        }
+        let sum = "aB".repeat(32);
+        assert_eq!(sum_in(&format!("{sum}  Turbo.exe\n")), Some("ab".repeat(32)));
+        for bad in [
+            sum.clone(),
+            format!("{sum}  Outro.exe"),
+            format!("{sum} Turbo.exe"),
+            format!("{}  Turbo.exe", &sum[2..]),
+            format!("{}zz  Turbo.exe", &sum[2..]),
+            "<html>".into(),
+            String::new(),
+        ] {
+            assert_eq!(sum_in(&bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -342,15 +350,15 @@ mod tests {
         let (exe, new) = (d.join("Turbo.exe"), d.join("Turbo.novo-1.exe"));
         std::fs::write(&exe, "velho").unwrap();
         std::fs::write(&new, "abc").unwrap();
-        let mut r =
-            Release { version: "9.9.9".into(), url: String::new(), size: 3, sum: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into() };
-        assert!(check(&new, &r).is_ok());
-        r.size = 4;
-        assert!(check(&new, &r).is_err());
-        (r.size, r.sum) = (3, "00".repeat(32));
-        assert!(check(&new, &r).is_err());
+        assert!(check(&new, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_ok());
+        assert!(check(&new, &"00".repeat(32)).is_err());
+        assert!(check(&d.join("nada.exe"), "").is_err());
         assert!(try_out(&new, "9.9.9").is_err(), "isto não é um programa");
 
+        freeze(true);
+        assert!(swap(&exe, &new).is_err(), "fechando, não começa a troca");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "velho");
+        freeze(false);
         swap(&exe, &new).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "abc");
         assert!(!new.exists());

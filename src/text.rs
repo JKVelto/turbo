@@ -79,8 +79,20 @@ fn class(c: char) -> Class {
     }
 }
 
+/// Sinal que está no texto e não tem desenho: serve para esconder, inverter ou mudar o que está escrito sem ninguém ver.
+/// Aqui ele aparece, como `�`. Ficam de fora os que juntam emojis e os que o persa e o hindi usam todo dia.
+pub fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0d}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Quantas colunas a letra ocupa.
+pub fn cols_of(c: char) -> usize {
+    if matches!(c, ' '..='~') || unseen(c) { 1 } else { c.width().unwrap_or(0) }
+}
+
 pub fn char_cells(c: char, col: usize, tab: usize) -> usize {
-    if c == '\t' { tab - col % tab } else { c.width().unwrap_or(0) }
+    if c == '\t' { tab - col % tab } else { cols_of(c) }
 }
 
 impl Text {
@@ -232,7 +244,7 @@ impl Text {
         while let Some(ch) = s[..c].chars().next_back() {
             c -= ch.len_utf8();
             let joined = s[..c].ends_with('\u{200d}');
-            if (ch == '\t' || ch.width().unwrap_or(0) > 0) && !joined {
+            if cols_of(ch) > 0 && !joined {
                 break;
             }
         }
@@ -247,7 +259,7 @@ impl Text {
         let mut first = true;
         let mut joined = false;
         for ch in s[p.c..].chars() {
-            if !first && !joined && (ch == '\t' || ch.width().unwrap_or(0) > 0) {
+            if !first && !joined && cols_of(ch) > 0 {
                 break;
             }
             joined = ch == '\u{200d}';
@@ -730,6 +742,20 @@ mod tests {
         assert!(t.redo());
         assert_eq!(t.text(), "olá mundo");
         assert_eq!(t.cur, pos(0, "olá mundo".len()));
+    }
+
+    #[test]
+    fn letra_que_nao_se_ve_ocupa_uma_coluna() {
+        for c in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{fe01}', '\u{e0061}', '\u{e0101}', '\u{1b}', '\0'] {
+            assert!(unseen(c) && cols_of(c) == 1, "{c:?}");
+        }
+        for c in ['a', ' ', 'ç', '世', '😀', '\u{200c}', '\u{200d}', '\u{fe0f}', '\u{301}', '\u{feff}'] {
+            assert!(!unseen(c), "{c:?}");
+        }
+        assert_eq!((cols_of('世'), cols_of('\u{301}'), cols_of('ç'), char_cells('\t', 1, 4)), (2, 0, 1, 3));
+        // O cursor para nela, então dá para apagar.
+        let t = Text::new("a\u{202e}b");
+        assert_eq!((t.next(pos(0, 1)), t.prev(pos(0, 4)), t.cells(pos(0, 5))), (pos(0, 4), pos(0, 1), 3));
     }
 
     #[test]

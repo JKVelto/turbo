@@ -128,6 +128,8 @@ pub struct Repo {
     pub log_sel: Option<String>,
 
     pub msg: Text,
+    /// Versão da mensagem que já está anotada para a próxima abertura.
+    msg_noted: u64,
     pub msg_sc: Scroll,
     pub amend: bool,
     pub sc: Scroll,
@@ -180,7 +182,8 @@ impl Repo {
             outgoing: HashSet::new(),
             log_sc: Scroll::default(),
             log_sel: None,
-            msg: Text::new(""),
+            msg: Text::default(),
+            msg_noted: Text::default().version,
             msg_sc: Scroll::default(),
             amend: false,
             sc: Scroll::default(),
@@ -419,6 +422,7 @@ impl App {
             },
             move |a, (path, place, web, remote, bad)| {
                 let jobs = a.jobs.clone();
+                let noted = a.mem.noted(&path);
                 let Some(s) = a.by_id(id) else { return };
                 s.probing = false;
                 s.trouble = bad;
@@ -435,7 +439,10 @@ impl App {
                     r.web = web;
                     r.remote = remote;
                     if let Some(k) = keep {
-                        r.msg = k.msg;
+                        (r.msg, r.msg_noted) = (k.msg, k.msg_noted);
+                    } else if let Some(m) = noted {
+                        r.msg.load(&m);
+                        r.msg_noted = r.msg.version;
                     }
                     s.repo = Some(r);
                     a.refresh(id);
@@ -1011,7 +1018,7 @@ impl App {
                 "Os ajustes de git dele fazem o que está abaixo no seu computador. Se o projeto é seu ou da sua equipe, pode confiar. Se a pasta veio de fora, confira antes com quem mandou.",
             )
             .warn()
-            .detail(list)
+            .detail(&list)
             .cancel("Cancelar")
             .button("Confiar e continuar", Look::Primary, move |a, _| {
                 home.trust(&v);
@@ -1284,13 +1291,11 @@ impl App {
                 .collect();
         if !risky.is_empty() {
             self.modal = Some(
-                Modal::new(
-                    "Tem arquivo que parece guardar senha",
-                    format!("{}\nDepois que uma senha vai para o GitHub, tirar de lá não basta: ela precisa ser trocada.", risky.join("\n")),
-                )
-                .warn()
-                .cancel("Cancelar")
-                .button("Incluir assim mesmo", Look::Danger, move |a, _| a.commit_now(id, push, all)),
+                Modal::new("Tem arquivo que parece guardar senha", "Depois que uma senha vai para o GitHub, tirar de lá não basta: ela precisa ser trocada.")
+                    .warn()
+                    .detail(&risky.join("\n"))
+                    .cancel("Cancelar")
+                    .button("Incluir assim mesmo", Look::Danger, move |a, _| a.commit_now(id, push, all)),
             );
             return;
         }
@@ -2099,8 +2104,24 @@ impl App {
         self.check_files();
     }
 
+    /// A mensagem de commit que está sendo escrita também volta na próxima abertura.
+    pub fn note_messages(&mut self) {
+        let mut new = false;
+        for s in &mut self.spaces {
+            let Some(r) = s.repo.as_deref_mut().filter(|r| r.msg_noted != r.msg.version) else { continue };
+            r.msg_noted = r.msg.version;
+            // A do último commit e a que o git sugere numa junção não são da pessoa.
+            let own = !r.amend && r.st.midway.is_none();
+            new |= self.mem.note(&s.path, &if own { r.msg.text() } else { String::new() });
+        }
+        if new {
+            self.remember();
+        }
+    }
+
     /// Trabalho com hora marcada: reler a situação e buscar novidades de tempos em tempos.
     pub fn tick(&mut self) {
+        self.note_messages();
         let now = Instant::now();
         let mut due = Vec::new();
         let mut next: Option<Instant> = None;

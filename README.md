@@ -48,8 +48,9 @@ Medido na versão 1.1, num Ryzen 5 7600X com Windows 11. A tela é desenhada pel
 ## Segurança
 
 - Uma pasta que veio de fora (um .zip, um pen drive) pode trazer programas escondidos nos ajustes do Git. O Turbo mostra o projeto com eles desligados e, antes da primeira mudança, diz em português o que cada um faz e pergunta se você confia. Também não procura outro computador da rede por causa do que está escrito nela, o que entregaria o seu login do Windows.
-- Colar várias linhas no terminal e abrir um arquivo que roda (`.bat`, `.exe` e parecidos) pedem o seu ok.
-- O que você digitou e não salvou volta na abertura seguinte, mesmo que falte luz ou o Windows reinicie.
+- Colar várias linhas no terminal e abrir um arquivo que roda (`.bat`, `.exe` e parecidos) pedem o seu ok, mostrando tudo o que vai rodar.
+- Letras invisíveis, um truque conhecido para esconder código ruim, aparecem como � no editor, nas mudanças, nos nomes de arquivo e nas perguntas.
+- O que você digitou e não salvou volta na abertura seguinte, mesmo que falte luz ou o Windows reinicie. A mensagem do commit também.
 - Uma vez por dia o Turbo olha a página de versões deste projeto. Se saiu uma nova, baixa, confere o resumo SHA-256, experimenta e deixa pronta para a próxima vez que você abrir.
 - Cada versão é compilada pelo próprio GitHub e tem uma prova pública de origem: `gh attestation verify Turbo.exe --repo JKVelto/turbo`.
 

@@ -578,6 +578,10 @@ pub fn set_explorer_menu(on: bool) -> Result<()> {
 
 /// Pasta de ajustes do programa.
 pub fn data_dir() -> PathBuf {
+    // Os testes nunca encostam nos ajustes de quem usa este computador.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("turbo-teste-{}", std::process::id()));
+    }
     if let Some(d) = std::env::var_os("TURBO_DADOS") {
         return PathBuf::from(d);
     }
@@ -693,7 +697,8 @@ mod tests {
 
     #[test]
     fn gravar_troca_o_arquivo_inteiro() {
-        let d = std::env::temp_dir().join(format!("turbo-teste-{}", std::process::id()));
+        // Pasta só deste teste: os outros gravam ajustes na de `data_dir` ao mesmo tempo.
+        let d = std::env::temp_dir().join(format!("turbo-gravar-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("nota com espaço e ção.txt");
         write_atomic(&f, b"um").unwrap();

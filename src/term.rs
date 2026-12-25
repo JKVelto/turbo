@@ -4,6 +4,7 @@
 use crate::geom::{Color, Rect, alpha_of, mix, over};
 use crate::gfx::is_box_char;
 use crate::sys::{self, wide};
+use crate::text::unseen;
 use crate::theme::Theme;
 use crate::ui::{Cursor, Input, Key, LEFT, MIDDLE, Mods, RIGHT, Scroll, Ui, vk};
 use crate::win::wake;
@@ -831,7 +832,7 @@ impl Term {
                     if glued.is_empty() {
                         ui.g.mono(x, y + base, cw, px, one, fg, look.bold, look.italic);
                     } else {
-                        let all: String = one.chars().chain(glued.iter().copied()).collect();
+                        let all: String = one.chars().chain(glued.iter().copied().filter(|c| !unseen(*c))).collect();
                         ui.g.mono(x, y + base, cw, px, &all, fg, look.bold, look.italic);
                     }
                 }

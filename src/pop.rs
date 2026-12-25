@@ -1,10 +1,9 @@
 //! O que aparece por cima: menus, a paleta (Ctrl+Shift+P), perguntas e avisos.
 
 use crate::app::App;
-use crate::font::Font;
 use crate::geom::{Color, Rect, with_alpha};
 use crate::icon::{self, Icon};
-use crate::ui::{Align, Field, LEFT, Look, MIDDLE, RIGHT, Scroll, Style, Ui, vk};
+use crate::ui::{Align, Field, LEFT, Look, MIDDLE, RIGHT, Raw, Scroll, Style, Ui, vk};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -106,7 +105,7 @@ impl Menu {
         let mut w = ui.s(180);
         for i in &self.items {
             let k = if i.keys.is_empty() { 0 } else { ui.width(&i.keys, sk) + ui.s(24) };
-            w = w.max(ui.width(&i.label, st) + k + ui.s(24) + if icons { ui.s(24) } else { 0 });
+            w = w.max(ui.width(&i.label, st) + k + 2 * (pad + ui.s(8)) + if icons { ui.s(24) } else { 0 });
         }
         let w = w.min(ui.g.w - ui.s(20));
         let h = pad * 2 + self.items.iter().map(|i| if i.sep { sh } else { rh }).sum::<i32>();
@@ -693,25 +692,24 @@ type Answer = Box<dyn FnOnce(&mut App, &str)>;
 pub struct Modal {
     title: String,
     body: String,
-    detail: String,
+    detail: Raw,
     field: Option<(Field, String)>,
     buttons: Vec<(String, Look, Option<Answer>)>,
     icon: Option<(Icon, bool)>,
     fresh: bool,
-    sc: Scroll,
 }
 
 impl Modal {
     pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
-        Self { title: title.into(), body: body.into(), detail: String::new(), field: None, buttons: Vec::new(), icon: None, fresh: true, sc: Scroll::default() }
+        Self { title: title.into(), body: body.into(), detail: Raw::default(), field: None, buttons: Vec::new(), icon: None, fresh: true }
     }
     pub fn warn(mut self) -> Self {
         self.icon = Some((icon::I_TRIANGLE_EXCLAMATION_POINT, true));
         self
     }
     /// Texto técnico, em caixa rolável.
-    pub fn detail(mut self, s: impl Into<String>) -> Self {
-        self.detail = s.into();
+    pub fn detail(mut self, s: &str) -> Self {
+        self.detail = Raw::new(s);
         self
     }
     pub fn field(mut self, value: &str, hint: &str) -> Self {
@@ -734,31 +732,40 @@ impl Modal {
     pub fn draw(&mut self, ui: &mut Ui, acts: &mut Acts) -> bool {
         let w = ui.s(460).min(ui.g.w - ui.s(40));
         let pad = ui.s(20);
-        let st = ui.st(ui.t.muted);
-        let lines = ui.wrap(&self.body, st, w - pad * 2);
-        let line_h = ui.s(21);
-        let body_h = if self.body.is_empty() { 0 } else { lines.len() as i32 * line_h + ui.s(6) };
-        let mono = Style { font: Font::Mono, size: 12.0, color: ui.t.muted };
-        let detail = if self.detail.is_empty() { Vec::new() } else { ui.wrap(&self.detail, mono, w - pad * 2 - ui.s(24)) };
-        let detail_full = detail.len() as i32 * ui.s(18);
-        let detail_h = if detail.is_empty() { 0 } else { detail_full.min(ui.s(170)) + ui.s(16) };
+        let st_title = Style { size: 16.0, ..ui.bold(ui.t.text) };
+        let lead = if self.icon.is_some() { ui.s(28) } else { 0 };
+        let title = ui.wrap_most(&self.title, st_title, w - pad * 2 - lead, 6);
+        let title_h = title.len().max(1) as i32 * ui.s(24);
         let field_h = if self.field.is_some() { ui.s(44) } else { 0 };
-        let h = pad + ui.s(24) + ui.s(8) + body_h + detail_h + field_h + ui.s(16) + ui.s(32) + pad;
+        let fixed = pad * 2 + title_h + ui.s(8) + field_h + ui.s(16) + ui.s(32);
+        // Texto comprido nunca empurra os botões para fora da janela.
+        let room = (ui.g.h - ui.s(20) - fixed).max(0);
+        let st = ui.st(ui.t.muted);
+        let line_h = ui.s(21);
+        let lines = ui.wrap_most(&self.body, st, w - pad * 2, ((room - ui.s(6)) / line_h).max(1) as usize);
+        let body_h = if self.body.is_empty() { 0 } else { lines.len() as i32 * line_h + ui.s(6) };
+        let detail_h = if self.detail.is_empty() {
+            0
+        } else {
+            let most = ui.s(170).max(ui.g.h * 2 / 5);
+            (ui.raw_h(&mut self.detail, w - pad * 2 - ui.s(24)).min(most) + ui.s(16)).min((room - body_h).max(ui.s(52)))
+        };
+        let h = fixed + body_h + detail_h;
         let r = Rect::new((ui.g.w - w) / 2, ((ui.g.h - h) / 3).max(ui.s(10)), w, h);
         let all = Rect::new(0, 0, ui.g.w, ui.g.h);
         ui.enter(all);
         ui.g.rect(all, if ui.t.dark { 0x7000_0000 } else { 0x3800_0000 });
         ui.panel_box(r, ui.s(8));
         let mut a = r.inset(pad, pad);
-        let mut top = a.cut_top(ui.s(24));
+        let mut top = a.cut_top(title_h);
         if let Some((i, bad)) = self.icon {
             let c = if bad { ui.t.warn } else { ui.t.accent };
-            ui.icon(top.cut_left(ui.s(20)), i, 18, c);
-            top.cut_left(ui.s(8));
+            ui.icon(Rect { w: ui.s(20), h: ui.s(24), ..top }, i, 18, c);
+            top.cut_left(lead);
         }
-        let title = self.title.clone();
-        let st_title = Style { size: 16.0, ..ui.bold(ui.t.text) };
-        ui.text_in(top, &title, st_title, Align::Left);
+        for l in &title {
+            ui.text_in(top.cut_top(ui.s(24)), l, st_title, Align::Left);
+        }
         a.cut_top(ui.s(8));
         for l in &lines {
             if body_h > 0 {
@@ -772,15 +779,9 @@ impl Modal {
         if detail_h > 0 {
             let b = a.cut_top(detail_h);
             ui.g.round_border(b, ui.s(4), ui.t.paper, ui.t.border, 1);
-            let view = b.inset(ui.s(10), ui.s(8));
-            let off = ui.scroll(&mut self.sc, view, detail_full);
-            ui.g.push_clip(view);
-            for (i, l) in detail.iter().enumerate() {
-                let y = view.y + i as i32 * ui.s(18) - off;
-                ui.text_in(Rect::new(view.x, y, view.w, ui.s(18)), l, mono, Align::Left);
-            }
-            ui.g.pop_clip();
-            ui.scrollbar(0x00d1_0002, &mut self.sc, Rect { w: b.w - ui.s(2), ..view }, detail_full);
+            let mut view = b.inset(ui.s(10), ui.s(8));
+            view.cut_right(ui.s(4));
+            ui.raw(0x00d1_0002, view, &mut self.detail);
         }
         if let Some((f, hint)) = &mut self.field {
             let b = a.cut_top(ui.s(44)).centered(w - pad * 2, ui.s(32));
@@ -877,8 +878,10 @@ pub fn draw_toasts(list: &mut Vec<Toast>, ui: &mut Ui, acts: &mut Acts, bottom: 
         let st = ui.st(ui.t.text);
         let sd = ui.small(ui.t.muted);
         let text_w = w - ui.s(76);
-        let title = ui.wrap(&t.title, st, text_w);
-        let mut detail = if t.detail.is_empty() { Vec::new() } else { ui.wrap(&t.detail, sd, text_w) };
+        let title = ui.wrap_most(&t.title, st, text_w, 5);
+        // Três linhas bastam aqui: o resto aparece em "Ver tudo".
+        let part = t.detail.char_indices().nth(600).map_or(t.detail.as_str(), |(i, _)| &t.detail[..i]);
+        let mut detail = if part.is_empty() { Vec::new() } else { ui.wrap(part, sd, text_w) };
         let more = !t.raw.is_empty() || detail.len() > 3;
         if detail.len() > 3 {
             detail.truncate(3);
@@ -933,7 +936,7 @@ pub fn draw_toasts(list: &mut Vec<Toast>, ui: &mut Ui, acts: &mut Acts, bottom: 
                     acts.add(move |app| {
                         let copy = detail.clone();
                         app.modal = Some(
-                            Modal::new(title, "").detail(detail).button("Copiar", Look::Soft, move |_, _| crate::sys::clipboard_set(&copy)).cancel("Fechar"),
+                            Modal::new(title, "").detail(&detail).button("Copiar", Look::Soft, move |_, _| crate::sys::clipboard_set(&copy)).cancel("Fechar"),
                         );
                     });
                     gone = Some(i);

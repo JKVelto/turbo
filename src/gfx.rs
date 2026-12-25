@@ -4,6 +4,7 @@
 use crate::font::{Bitmap, Font, Fonts, Kind, Shaped, blend_lcd};
 use crate::geom::{Color, Rect, alpha_of, mix, with_alpha};
 use crate::icon::{Icon, Icons};
+use crate::text::{cols_of, unseen};
 use std::rc::Rc;
 use windows::Win32::Graphics::Gdi::*;
 
@@ -254,8 +255,7 @@ impl Gfx {
         if text.trim().is_empty() {
             return;
         }
-        let cols: i32 =
-            if text.is_ascii() { text.len() as i32 } else { text.chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as i32).sum() };
+        let cols: i32 = if text.is_ascii() { text.len() as i32 } else { text.chars().map(|c| cols_of(c) as i32).sum() };
         let up = (size * 1.3) as i32 + 2;
         let b = Rect::new(x - cw / 2, base - up, cols * cw + cw * 2, up + (size * 0.5) as i32 + 3);
         if !b.intersects(self.clip()) {
@@ -397,11 +397,12 @@ impl Gfx {
                                 ch = crate::sys::join_accent(ch, n).unwrap_or(ch);
                             }
                         }
-                        let w = if ch.is_ascii() { 1 } else { unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as i32 };
+                        let w = cols_of(ch) as i32;
                         if px >= clip.right() + cw {
                             break;
                         }
                         if ch != ' ' && w > 0 && px + (w + 1) * cw >= clip.x {
+                            let ch = if unseen(ch) { char::REPLACEMENT_CHARACTER } else { ch };
                             let g = self.fonts.mono_glyph(ch, *bold, *size, *cw, color);
                             let b = self.fonts.bitmap(g.face, g.gid, g.size_q, 0.0, *italic);
                             let gx = px + i32::from(g.dx);

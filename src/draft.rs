@@ -212,6 +212,56 @@ impl App {
 mod tests {
     use super::*;
 
+    /// Reabrir na versão nova não pergunta pelo que falta salvar. Então ele tem de estar lá quando ela abre.
+    #[test]
+    fn reabrir_traz_o_que_faltava_salvar() {
+        let d = sys::data_dir().join("reabrir");
+        let f = d.join("a.txt");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&f, "um\n").unwrap();
+        std::fs::write(sys::data_dir().join("ajustes.json"), r#"{"terminal":"Prompt de Comando"}"#).unwrap();
+        let open = || {
+            let mut a = App::new(crate::ui::Ui::new(900, 600, 1.0, true).unwrap(), 1.0, true);
+            a.start(&[]);
+            a.open_project(&d);
+            a.open_file(&f, None, true);
+            // Terminal encerrado antes de terminar de abrir segura a pasta por uns segundos.
+            for _ in 0..200 {
+                a.run(Vec::new());
+                if a.now().and_then(|s| s.terms.first()).is_some_and(|t| t.screen().contains('>')) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            a
+        };
+        let text = |a: &mut App| a.now_mut().and_then(crate::space::Space::editor).map(|e| (e.t.text(), e.dirty()));
+
+        let mut a = open();
+        a.now_mut().and_then(crate::space::Space::editor).unwrap().t.insert("dois ");
+        a.run(Vec::new());
+        a.ask_reopen();
+        // As voltas que ainda acontecem até a janela sumir.
+        for _ in 0..3 {
+            a.run(Vec::new());
+        }
+        drop(a);
+        assert_eq!(text(&mut open()), Some(("dois um\n".into(), true)));
+
+        // Fechar sabendo do aviso é outra coisa: não volta nada.
+        let mut a = open();
+        a.drop_drafts();
+        drop(a);
+        assert_eq!(text(&mut open()), Some(("um\n".into(), false)));
+        crate::term::farewell();
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(sys::data_dir()).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn guarda_e_le_de_volta() {
         let (path, text) = (PathBuf::from(r"C:\a b\ç.txt"), "linha 1\n\tção \"aspas\" \\ 😀\n");

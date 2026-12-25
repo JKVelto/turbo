@@ -248,6 +248,7 @@ impl Play {
             "colar" => {
                 sys::clipboard_set(&line.trim_start()["colar".len()..].trim_start().replace("\\n", "\n"));
                 self.turn(vec![Ev::Key(Key { vk: u16::from(b'V'), m: Mods { ctrl: true, ..Mods::default() } })]);
+                self.a.ui.inp.mods = Mods::default();
                 self.settle();
             }
             "copiado" => {

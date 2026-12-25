@@ -136,6 +136,9 @@ pub struct App {
     child_at: Instant,
     child_busy: bool,
     save_due: Option<Instant>,
+    /// Já guardou tudo e só espera a janela sumir. Daqui em diante nada roda: sem projetos na mão, uma tarefa de fundo
+    /// acharia que os rascunhos e a lista de projetos sobraram e jogaria fora.
+    closing: bool,
     frames: u64,
     strikes: u8,
 }
@@ -184,6 +187,7 @@ impl App {
             child_at: now,
             child_busy: false,
             save_due: None,
+            closing: false,
             frames: 0,
             strikes: 0,
         };
@@ -247,6 +251,9 @@ impl App {
 
     /// Trata os eventos, desenha e devolve o que mudou na tela e quando acordar de novo.
     pub fn run(&mut self, evs: Vec<Ev>) -> (Vec<Rect>, Wait) {
+        if self.closing {
+            return (Vec::new(), Wait::Forever);
+        }
         let mut need = !evs.is_empty() || self.frames == 0 || self.ui.animate || self.ui.wake.is_some_and(|t| t <= Instant::now());
         while let Ok(j) = self.rx.try_recv() {
             j(self);
@@ -265,10 +272,13 @@ impl App {
         }
         self.frame();
         for _ in 0..3 {
-            if !self.ui.again {
+            if !self.ui.again || self.closing {
                 break;
             }
             self.frame();
+        }
+        if self.closing {
+            return (Vec::new(), Wait::Forever);
         }
         let dirty = self.ui.g.end();
         if let Some(w) = wake {
@@ -954,8 +964,8 @@ impl App {
         let Some((i, label, ready)) = update::chip(s) else { return };
         let c = if ready { ui.t.accent } else { ui.t.faint };
         let st = ui.small(c);
-        let w = ui.width(&label, st) + ui.s(34);
-        let r = b.cut_right(w).centered(w - ui.s(6), ui.s(22));
+        let w = ui.width(&label, st) + 2 * ui.s(7) + ui.s(14) + ui.s(5);
+        let r = b.cut_right(w + ui.s(6)).centered(w, ui.s(22));
         if ready && ui.over(r) {
             ui.g.round(r, ui.s(3), with_alpha(ui.t.accent, 34));
             ui.cursor = crate::ui::Cursor::Hand;
@@ -1275,7 +1285,7 @@ impl App {
         let n = text.lines().count();
         self.modal = Some(
             Modal::new(format!("Colar {n} linhas no terminal?"), "Aqui cada linha roda assim que entra. Se veio de um site, leia antes.")
-                .detail(text)
+                .detail(&text)
                 .cancel("Cancelar")
                 .button("Colar", Look::Primary, move |a, _| {
                     if let Some(t) = a.spaces.iter().flat_map(|s| &s.terms).find(|t| t.id == id) {
@@ -1483,19 +1493,31 @@ impl App {
     fn quit(&mut self, back: bool) {
         self.save_state();
         self.wind_down();
-        if !back {
-            self.drop_drafts();
-        } else if let Ok(exe) = std::env::current_exe() {
+        if back {
             self.keep_drafts();
-            let _ = std::process::Command::new(exe).args(["--depois-de", &std::process::id().to_string()]).spawn();
+            let me = std::process::id().to_string();
+            let again = || std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--depois-de", &me]).spawn());
+            if !self.headless
+                && let Err(e) = again()
+            {
+                update::freeze(false);
+                self.bad(format!("Não consegui abrir o Turbo de novo: {e}"));
+                return;
+            }
+        } else {
+            self.drop_drafts();
         }
+        self.closing = true;
         self.spaces.clear();
         win::destroy();
     }
 
     /// Antes de sair: termina o que já foi pedido ao git e não deixa a troca de versão pela metade.
     pub fn wind_down(&mut self) {
-        update::freeze();
+        // Sem janela ninguém se atualiza, e os testes dividem o mesmo processo.
+        if !self.headless {
+            update::freeze(true);
+        }
         let end = Instant::now() + Duration::from_secs(3);
         for r in self.spaces.iter().filter_map(|s| s.repo.as_ref()) {
             r.settle(end.saturating_duration_since(Instant::now()));
@@ -1510,6 +1532,7 @@ impl App {
     }
 
     pub fn save_state(&mut self) {
+        self.note_messages();
         self.save_due = None;
         if let Some(p) = win::placement() {
             self.mem.window = Some(p);

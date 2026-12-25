@@ -162,6 +162,8 @@ pub struct Memory {
     pub looked: i64,
     /// Versão que abriu da última vez.
     pub version: String,
+    /// Pasta do projeto -> mensagem de commit escrita e ainda não usada.
+    notes: BTreeMap<String, String>,
     /// Cor de cada projeto, como a de uma equipe: a primeira que ele ganhou fica para sempre.
     tints: BTreeMap<String, u8>,
 }
@@ -180,6 +182,7 @@ impl Default for Memory {
             pinned: Vec::new(),
             looked: 0,
             version: String::new(),
+            notes: BTreeMap::new(),
             tints: BTreeMap::new(),
         }
     }
@@ -222,6 +225,7 @@ impl Memory {
             pinned: paths(&v["fixados"]),
             looked: v["versao_procurada_em"].as_i64().unwrap_or(0),
             version: v["versao"].as_str().unwrap_or_default().to_owned(),
+            notes: v["mensagens"].as_object().map(|o| o.iter().filter_map(|(k, s)| Some((k.clone(), s.as_str()?.to_owned()))).collect()).unwrap_or_default(),
             tints: v["cores"].as_object().map(|o| o.iter().filter_map(|(k, n)| Some((k.clone(), n.as_u64()? as u8 % TINTS))).collect()).unwrap_or_default(),
         }
     }
@@ -243,12 +247,26 @@ impl Memory {
         m.insert("fixados".into(), json!(self.pinned));
         m.insert("versao_procurada_em".into(), json!(self.looked));
         m.insert("versao".into(), json!(self.version));
+        m.insert("mensagens".into(), json!(self.notes));
         m.insert("cores".into(), json!(self.tints));
         Value::Object(m)
     }
 
     pub fn save(&self) {
         write("estado.json", &self.json());
+    }
+
+    /// Guarda a mensagem de commit em andamento de um projeto. Devolve se algo mudou.
+    pub fn note(&mut self, project: &Path, text: &str) -> bool {
+        const MOST: usize = 10_000;
+        let k = project.to_string_lossy().into_owned();
+        if text.trim().is_empty() || text.len() > MOST {
+            return self.notes.remove(&k).is_some();
+        }
+        self.notes.insert(k, text.to_owned()).as_deref() != Some(text)
+    }
+    pub fn noted(&self, project: &Path) -> Option<String> {
+        self.notes.get(&*project.to_string_lossy()).cloned()
     }
 
     pub fn tint(&self, name: &str) -> u8 {
@@ -291,7 +309,10 @@ mod tests {
         m.touch(Path::new("a"));
         assert_eq!(m.recent, [PathBuf::from("a"), PathBuf::from("b")]);
         m.paint("site");
+        assert!(m.note(Path::new(r"C:\ção"), "Título\n\ncorpo") && !m.note(Path::new(r"C:\ção"), "Título\n\ncorpo"));
         assert_eq!(Memory::from(&m.json()), m);
+        assert_eq!(m.noted(Path::new(r"C:\ção")).as_deref(), Some("Título\n\ncorpo"));
+        assert!(m.note(Path::new(r"C:\ção"), " \n") && m.noted(Path::new(r"C:\ção")).is_none());
     }
 
     #[test]
