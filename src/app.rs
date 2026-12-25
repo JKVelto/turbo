@@ -955,7 +955,7 @@ impl App {
                 .item("Clonar do GitHub…", "", icon::I_CLOUD_DOWNLOAD, garage::pick_clone)
                 .item("Projeto novo…", "", icon::I_FOLDER_PLUS, garage::ask_new)
                 .sep()
-                .item("Comandos e atalhos", "F1", icon::I_COMMAND, cmd::palette)
+                .item("Comandos e atalhos", "Ctrl+Shift+P", icon::I_COMMAND, cmd::palette)
                 .item("Ir para arquivo", "Ctrl+P", icon::I_FILE_SEARCH, cmd::pick_file)
                 .only_if(has)
                 .item("Rodar um script do projeto", "Ctrl+Shift+X", icon::I_PLAY, cmd::pick_script)

@@ -239,7 +239,7 @@ pub fn draw(a: &mut App, r: Rect, _focused: bool) {
     }
 
     l.head(ui, "Windows");
-    let c = l.row(ui, "Abrir com o Turbo", "Aparece ao clicar com o botão direito em uma pasta no Explorador", 60);
+    let c = l.row(ui, "Abrir com o Turbo", "No botão direito de uma pasta. No Windows 11 fica em Mostrar mais opções", 60);
     if switch(ui, c, me.menu) {
         let on = !me.menu;
         match sys::set_explorer_menu(on) {

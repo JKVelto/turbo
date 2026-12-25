@@ -1,4 +1,4 @@
-//! O que aparece por cima: menus, a paleta (F1), perguntas e avisos.
+//! O que aparece por cima: menus, a paleta (Ctrl+Shift+P), perguntas e avisos.
 
 use crate::app::App;
 use crate::font::Font;

@@ -342,10 +342,10 @@ fn body(cx: &mut Ctx, s: &mut Space, mut r: Rect) {
                     let (x, y) = (cx.ui.inp.mx, cx.ui.inp.my);
                     let changed = change.is_some().then_some(rel).flatten();
                     let p = e.path.clone();
-                    let (sel, text) = (e.t.has_sel(), e.is_text());
+                    let (sel, wrap) = (e.t.has_sel(), e.is_text().then_some(e.wrap));
                     cx.acts.add(move |a| {
                         a.focus = Focus::Tab;
-                        a.menu = Some(edit_menu(x, y, sel, text, changed, &p));
+                        a.menu = Some(edit_menu(x, y, sel, wrap, changed, &p));
                     });
                 }
             }
@@ -397,7 +397,9 @@ fn clash_banner(cx: &mut Ctx, e: &mut editor::Editor, path: String, left: usize,
     }
 }
 
-fn edit_menu(x: i32, y: i32, sel: bool, text: bool, changed: Option<String>, p: &Path) -> Menu {
+/// `wrap`: se as linhas estão quebradas, ou nada quando não é texto.
+fn edit_menu(x: i32, y: i32, sel: bool, wrap: Option<bool>, changed: Option<String>, p: &Path) -> Menu {
+    let text = wrap.is_some();
     let key = |c: char| move |a: &mut App| a.press(c as u16, crate::ui::Mods { ctrl: true, ..Default::default() });
     let mut m = Menu::new(x, y)
         .item("Recortar", "Ctrl+X", icon::I_SCISSORS, key('X'))
@@ -410,6 +412,8 @@ fn edit_menu(x: i32, y: i32, sel: bool, text: bool, changed: Option<String>, p: 
         .only_if(text)
         .sep()
         .item("Procurar", "Ctrl+F", icon::I_SEARCH, key('F'))
+        .only_if(text)
+        .check("Quebrar linhas compridas", wrap == Some(true), cmd::flip_wrap)
         .only_if(text);
     if let Some(c) = changed {
         m = m.item("Ver o que mudou neste arquivo", "", icon::I_FILE_DIFF, move |a| a.open_diff(What::Work, "Mudanças", Some(&c)));
@@ -628,7 +632,7 @@ fn nothing(cx: &mut Ctx, r: Rect) {
         (icon::I_FILE_DIFF, "Ver o que mudou", "Ctrl+Shift+D", cmd::see_changes),
         (icon::I_FILE_SEARCH, "Ir para um arquivo", "Ctrl+P", cmd::pick_file),
         (icon::I_GAUGE, "Garagem", "Ctrl+Shift+H", App::show_garage),
-        (icon::I_COMMAND, "Todos os comandos", "F1", cmd::palette),
+        (icon::I_COMMAND, "Todos os comandos", "Ctrl+Shift+P", cmd::palette),
     ];
     for (i, label, keys, f) in list {
         let b = Rect::new(c.x, y, w, rh);

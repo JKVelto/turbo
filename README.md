@@ -59,7 +59,7 @@ Os ajustes ficam em `%APPDATA%\Turbo`. O Turbo não coleta nada: só conversa co
 
 | Tecla | O que faz |
 |---|---|
-| F1 ou Ctrl+Shift+P | Todos os comandos |
+| Ctrl+Shift+P ou F1 | Todos os comandos |
 | Ctrl+P | Ir para um arquivo |
 | Ctrl+Shift+H | Garagem |
 | Ctrl+Tab, Ctrl+1 a 9 | Trocar de projeto |

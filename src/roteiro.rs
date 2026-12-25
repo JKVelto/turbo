@@ -217,8 +217,9 @@ impl Play {
                 self.click(r, b, n);
                 self.settle();
             }
+            // x y e, se quiser, o botão: 1 é o direito.
             "ponto" => {
-                self.click(Rect::new(num(1, 0) as i32, num(2, 0) as i32, 1, 1), 0, 1);
+                self.click(Rect::new(num(1, 0) as i32, num(2, 0) as i32, 1, 1), num(3, 0) as usize, 1);
                 self.settle();
             }
             "arrastar" => {

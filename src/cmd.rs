@@ -1,4 +1,4 @@
-//! Comandos, atalhos e a paleta (F1), onde se acha qualquer comando, projeto ou arquivo escrevendo.
+//! Comandos, atalhos e a paleta (Ctrl+Shift+P), onde se acha qualquer comando, projeto ou arquivo escrevendo.
 
 use crate::app::{App, Focus, Page, Panel};
 use crate::diffview::What;
@@ -62,7 +62,8 @@ macro_rules! cmds {
 }
 
 pub static CMDS: &[Cmd] = cmds![
-    "Todos os comandos", I_COMMAND, [(vk::F1, 0), (k('P'), C | S)], true, always, palette;
+    // O F1 também vale, mas fica fora dos menus: programas de ditado e de gravação costumam tomar essa tecla.
+    "Todos os comandos", I_COMMAND, [(k('P'), C | S), (vk::F1, 0)], true, always, palette;
     "Ir para arquivo", I_FILE_SEARCH, [(k('P'), C)], true, open, pick_file;
     "Garagem: todos os projetos", I_GAUGE, [(k('H'), C | S)], true, always, App::show_garage;
     "Abrir pasta…", I_FOLDER_OPEN, [(k('O'), C)], false, always, App::ask_folder;
@@ -121,11 +122,7 @@ pub static CMDS: &[Cmd] = cmds![
     "Achar o próximo", I_CHEVRON_DOWN, [(vk::F3, 0)], false, on_file, |a| find_next(a, false);
     "Achar o anterior", I_CHEVRON_UP, [(vk::F3, S)], false, on_file, |a| find_next(a, true);
     "Ir para linha…", I_LIST_FILTER, [(k('G'), C)], false, on_file, pick_line;
-    "Quebrar linhas compridas", I_TEXT_WRAP, [(k('Z'), A)], false, on_file, |a| {
-        if let Some(e) = a.now_mut().and_then(Space::editor) {
-            e.wrap = !e.wrap;
-        }
-    };
+    "Quebrar linhas compridas", I_TEXT_WRAP, [(k('Z'), A)], false, on_file, flip_wrap;
     "Próxima aba", I_ARROW_RIGHT, [(vk::PGDN, C)], true, open, |a| step_tab(a, 1);
     "Aba anterior", I_ARROW_LEFT_RIGHT, [(vk::PGUP, C)], true, open, |a| step_tab(a, -1);
     "Fechar aba", I_X, [(k('W'), C), (k('W'), C | S)], false, not_term, |a| {
@@ -147,6 +144,12 @@ pub static CMDS: &[Cmd] = cmds![
         a.open_file(&Settings::file(), None, true);
     };
 ];
+
+pub fn flip_wrap(a: &mut App) {
+    if let Some(e) = a.now_mut().and_then(Space::editor) {
+        e.wrap = !e.wrap;
+    }
+}
 
 fn commit_here(a: &App) -> bool {
     repo(a) && a.page_now() == Page::Work && matches!(a.focus, Focus::Commit | Focus::Changes)
@@ -215,7 +218,8 @@ pub fn hotkeys(a: &mut App) {
         return;
     }
     // Esc numa tela cheia (Garagem, Ajustes) volta para o projeto.
-    if key.vk == vk::ESC && bits == 0 && a.page != Page::Work && a.now().is_some() && !a.garage.typing() {
+    let clearing = a.page == Page::Garage && a.garage.typing();
+    if key.vk == vk::ESC && bits == 0 && a.page != Page::Work && a.now().is_some() && !clearing {
         a.ui.inp.key = None;
         a.page = Page::Work;
         a.back_to_work();
